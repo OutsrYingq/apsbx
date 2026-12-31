@@ -12,9 +12,10 @@ import (
 
 	"apsbx/internal/apclient"
 	"apsbx/internal/journal"
+	"apsbx/internal/profile"
 )
 
-const (
+var (
 	Version          = "0.1.0-dev"
 	ContractBaseline = "baseline-v2.72"
 )
@@ -40,6 +41,8 @@ func NewApp() *App {
 
 // CommonFlags holds connection and output flags accepted both before and after a subcommand.
 type CommonFlags struct {
+	Profile       string
+	ConfigFile    string
 	BaseURL       string
 	TokenEnv      string
 	TokenFile     string
@@ -51,6 +54,8 @@ type CommonFlags struct {
 }
 
 func (c *CommonFlags) bind(fs *flag.FlagSet) {
+	fs.StringVar(&c.Profile, "profile", c.Profile, "Optional named non-sensitive profile (default: $AP_SANDBOX_PROFILE or config default)")
+	fs.StringVar(&c.ConfigFile, "config", c.ConfigFile, "Optional profile config file path (default: $AP_SANDBOX_CONFIG)")
 	fs.StringVar(&c.BaseURL, "base-url", c.BaseURL, "AP Control Plane base URL (default: $AP_BASE_URL)")
 	fs.StringVar(&c.TokenEnv, "token-env", c.TokenEnv, "Environment variable holding Caller Bearer token (default: AP_SANDBOX_TOKEN)")
 	fs.StringVar(&c.TokenFile, "token-file", c.TokenFile, "Read Caller Bearer token from file (default: $AP_SANDBOX_TOKEN_FILE)")
@@ -69,16 +74,60 @@ func (a *App) defaultCommonFlags() CommonFlags {
 	}
 }
 
+func (a *App) resolveActiveProfile(cf CommonFlags) (*profile.Profile, error) {
+	requested := strings.TrimSpace(cf.Profile)
+	if requested == "" {
+		requested = strings.TrimSpace(a.Getenv("AP_SANDBOX_PROFILE"))
+	}
+	store, err := a.openProfileStore(cf)
+	if err != nil {
+		if requested != "" {
+			return nil, err
+		}
+		return nil, nil
+	}
+	cfg, err := store.Load()
+	if err != nil {
+		if requested != "" || strings.TrimSpace(cf.ConfigFile) != "" || strings.TrimSpace(a.Getenv("AP_SANDBOX_CONFIG")) != "" {
+			return nil, err
+		}
+		return nil, nil
+	}
+	name := requested
+	if name == "" {
+		name = cfg.DefaultProfile
+	}
+	if name == "" {
+		return nil, nil
+	}
+	p, ok := cfg.Profiles[name]
+	if !ok {
+		if requested != "" {
+			return nil, fmt.Errorf("profile %q not found in %s", requested, store.Path())
+		}
+		return nil, nil
+	}
+	return &p, nil
+}
+
 func (a *App) resolveClientAndJournal(cf CommonFlags) (*apclient.Client, *journal.Store, error) {
+	prof, err := a.resolveActiveProfile(cf)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	baseURL := strings.TrimSpace(cf.BaseURL)
 	if baseURL == "" {
 		baseURL = strings.TrimSpace(a.Getenv("AP_BASE_URL"))
 	}
+	if baseURL == "" && prof != nil {
+		baseURL = strings.TrimSpace(prof.BaseURL)
+	}
 	if baseURL == "" {
-		return nil, nil, errors.New("missing AP base URL: set AP_BASE_URL or pass --base-url")
+		return nil, nil, errors.New("missing AP base URL: set AP_BASE_URL, pass --base-url, or configure a profile")
 	}
 
-	token, err := a.resolveToken(cf)
+	token, err := a.resolveToken(cf, prof)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -86,6 +135,9 @@ func (a *App) resolveClientAndJournal(cf CommonFlags) (*apclient.Client, *journa
 	caFile := strings.TrimSpace(cf.CAFile)
 	if caFile == "" {
 		caFile = strings.TrimSpace(a.Getenv("AP_CA_FILE"))
+	}
+	if caFile == "" && prof != nil {
+		caFile = strings.TrimSpace(prof.CAFile)
 	}
 
 	client, err := apclient.New(apclient.Config{
@@ -111,10 +163,13 @@ func (a *App) resolveClientAndJournal(cf CommonFlags) (*apclient.Client, *journa
 	return client, store, nil
 }
 
-func (a *App) resolveToken(cf CommonFlags) (string, error) {
+func (a *App) resolveToken(cf CommonFlags, prof *profile.Profile) (string, error) {
 	tokenFile := strings.TrimSpace(cf.TokenFile)
 	if tokenFile == "" {
 		tokenFile = strings.TrimSpace(a.Getenv("AP_SANDBOX_TOKEN_FILE"))
+	}
+	if tokenFile == "" && prof != nil && strings.TrimSpace(prof.TokenFile) != "" {
+		tokenFile = strings.TrimSpace(prof.TokenFile)
 	}
 	if tokenFile != "" {
 		raw, err := os.ReadFile(tokenFile)
@@ -129,6 +184,9 @@ func (a *App) resolveToken(cf CommonFlags) (string, error) {
 	}
 
 	envName := strings.TrimSpace(cf.TokenEnv)
+	if (envName == "" || envName == "AP_SANDBOX_TOKEN") && prof != nil && strings.TrimSpace(prof.TokenEnv) != "" {
+		envName = strings.TrimSpace(prof.TokenEnv)
+	}
 	if envName == "" {
 		envName = "AP_SANDBOX_TOKEN"
 	}
@@ -204,6 +262,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return a.cmdKill(ctx, rootCF, subArgs)
 	case "recover":
 		return a.cmdRecover(ctx, rootCF, subArgs)
+	case "profile":
+		return a.cmdProfile(ctx, rootCF, subArgs)
 	case "skill":
 		return a.cmdSkill(ctx, subArgs)
 	default:
@@ -257,6 +317,7 @@ Commands:
   export       Stream & verify multipart/mixed tar.gz + manifest export
   delete       Release a sandbox (optional --wait until terminal)
   recover      Inspect lost-receipt operations by key or list local recovery journal
+  profile      Manage non-sensitive AP connection profiles (list | set | remove)
   skill        Install or inspect the embedded Agent Skill (install | status)
   version      Print CLI version and contract baseline
 

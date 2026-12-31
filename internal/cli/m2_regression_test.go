@@ -1,0 +1,373 @@
+package cli
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"apsbx/internal/apclient"
+)
+
+func TestBusyQueueFullRetrySameKeyAndWriteFencedDelete(t *testing.T) {
+	var mu sync.Mutex
+	var seenCreateKeys []string
+	var seenUploadKeys []string
+	var seenExecKeys []string
+	writeFenced := false
+	deletedWhileFenced := false
+	sbxID := "22222222-2222-4222-8222-222222222222"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		writeErr := func(status int, code, msg string, retryAfter string) {
+			if retryAfter != "" {
+				w.Header().Set("Retry-After", retryAfter)
+			}
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{"code": code, "message": msg, "status": status, "traceId": "tr_m2"},
+			})
+		}
+
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes":
+			seenCreateKeys = append(seenCreateKeys, r.Header.Get("Idempotency-Key"))
+			if len(seenCreateKeys) == 1 {
+				writeErr(http.StatusTooManyRequests, "SANDBOX_QUEUE_FULL", "queue full", "1")
+				return
+			}
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(apclient.SandboxView{
+				ID: sbxID, CreateKey: r.Header.Get("Idempotency-Key"), State: "ready", Network: "none",
+			})
+
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes/"+sbxID+"/uploads":
+			seenUploadKeys = append(seenUploadKeys, r.Header.Get("Idempotency-Key"))
+			_, _ = io.Copy(io.Discard, r.Body)
+			if len(seenUploadKeys) == 1 {
+				writeErr(http.StatusConflict, "SANDBOX_BUSY", "busy", "1")
+				return
+			}
+			src := "sandbox"
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(apclient.SandboxUploadReceipt{
+				SandboxID: sbxID, UploadKey: r.Header.Get("Idempotency-Key"), Mode: "file",
+				Target: r.Header.Get("X-AP-Upload-Target"), ContentSHA256: r.Header.Get("X-AP-Content-SHA256"),
+				Status: "committed", Source: &src, ContentAvailable: true,
+			})
+
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes/"+sbxID+"/execs":
+			seenExecKeys = append(seenExecKeys, r.Header.Get("Idempotency-Key"))
+			if writeFenced {
+				writeErr(http.StatusConflict, "SANDBOX_WRITE_FENCED", "write fenced", "")
+				return
+			}
+			if len(seenExecKeys) == 1 {
+				writeErr(http.StatusConflict, "SANDBOX_BUSY", "busy", "1")
+				return
+			}
+			zero := 0
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(apclient.SandboxExecView{
+				ExecID: "ex-1", SandboxID: sbxID, OpKey: r.Header.Get("Idempotency-Key"),
+				Status: "succeeded", Source: "sandbox", ExitCode: &zero, ContentAvailable: true,
+			})
+
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/sandboxes/"+sbxID:
+			if writeFenced {
+				deletedWhileFenced = true
+			}
+			reason := "deleted_by_caller"
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(apclient.SandboxView{
+				ID: sbxID, State: "terminated", TerminationReason: &reason, WriteFenced: writeFenced,
+			})
+
+		default:
+			writeErr(http.StatusNotFound, "SANDBOX_NOT_FOUND", "not found", "")
+		}
+	}))
+	defer srv.Close()
+
+	env := map[string]string{
+		"AP_BASE_URL":          srv.URL,
+		"AP_SANDBOX_TOKEN":     "tok-m2",
+		"AP_SANDBOX_STATE_DIR": t.TempDir(),
+	}
+
+	// 1. 429 SANDBOX_QUEUE_FULL retries with EXACT same createKey
+	code, out, _ := runCLI(t, env, "create", "--template", "node24-dev", "--network", "none")
+	if code != ExitOK || out["ok"] != true {
+		t.Fatalf("create retry failed: code=%d out=%v", code, out)
+	}
+	if len(seenCreateKeys) != 2 || seenCreateKeys[0] != seenCreateKeys[1] {
+		t.Fatalf("expected 2 create attempts with identical key, got %v", seenCreateKeys)
+	}
+
+	// 2. 409 SANDBOX_BUSY retries upload with EXACT same uploadKey
+	tmpFile := filepath.Join(t.TempDir(), "patch.txt")
+	_ = os.WriteFile(tmpFile, []byte("patch-data\n"), 0o644)
+	code, out, _ = runCLI(t, env, "upload", "--sandbox", sbxID, "--file", tmpFile, "--dest", "/work/inputs/patch.txt")
+	if code != ExitOK || out["ok"] != true {
+		t.Fatalf("upload retry failed: code=%d out=%v", code, out)
+	}
+	if len(seenUploadKeys) != 2 || seenUploadKeys[0] != seenUploadKeys[1] {
+		t.Fatalf("expected 2 upload attempts with identical key, got %v", seenUploadKeys)
+	}
+
+	// 3. 409 SANDBOX_BUSY retries exec with EXACT same opKey
+	code, out, _ = runCLI(t, env, "exec", "--sandbox", sbxID, "--", "true")
+	if code != ExitOK || out["ok"] != true {
+		t.Fatalf("exec retry failed: code=%d out=%v", code, out)
+	}
+	if len(seenExecKeys) != 2 || seenExecKeys[0] != seenExecKeys[1] {
+		t.Fatalf("expected 2 exec attempts with identical key, got %v", seenExecKeys)
+	}
+
+	// 4. 409 SANDBOX_WRITE_FENCED blocks exec with writeFenced=true, retrySafe=false, while DELETE succeeds
+	mu.Lock()
+	writeFenced = true
+	mu.Unlock()
+	code, out, _ = runCLI(t, env, "exec", "--sandbox", sbxID, "--key", "ex_fenced", "--", "true")
+	if code != ExitConflictLimit || out["writeFenced"] != true || out["retrySafe"] != false {
+		t.Fatalf("expected writeFenced conflict, got code=%d out=%v", code, out)
+	}
+	code, out, _ = runCLI(t, env, "delete", "--sandbox", sbxID)
+	if code != ExitOK || !deletedWhileFenced {
+		t.Fatalf("expected delete to succeed while writeFenced, code=%d deleted=%t out=%v", code, deletedWhileFenced, out)
+	}
+}
+
+func TestSlowUploadInterruptReturnsUnknownAndNeverReplaysNewKey(t *testing.T) {
+	var mu sync.Mutex
+	uploadPosts := 0
+	uploadStatus := "unknown"
+	sbxID := "33333333-3333-4333-8333-333333333333"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes/"+sbxID+"/uploads":
+			uploadPosts++
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{"code": "SANDBOX_OPERATION_UNKNOWN", "message": "proxy timeout", "status": 504},
+			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/sandboxes/"+sbxID+"/upload-keys/"):
+			key := strings.TrimPrefix(r.URL.Path, "/v1/sandboxes/"+sbxID+"/upload-keys/")
+			src := "sandbox"
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(apclient.SandboxUploadReceipt{
+				SandboxID: sbxID, UploadKey: key, Mode: "file", Target: "/work/inputs/big.bin",
+				Status: uploadStatus, Source: &src, ContentAvailable: true,
+			})
+		}
+	}))
+	defer srv.Close()
+
+	env := map[string]string{
+		"AP_BASE_URL":          srv.URL,
+		"AP_SANDBOX_TOKEN":     "tok-m2",
+		"AP_SANDBOX_STATE_DIR": t.TempDir(),
+	}
+	f := filepath.Join(t.TempDir(), "big.bin")
+	_ = os.WriteFile(f, []byte("payload-bytes"), 0o644)
+
+	code, out, _ := runCLI(t, env, "upload", "--sandbox", sbxID, "--file", f, "--dest", "/work/inputs/big.bin", "--key", "up_slow_01")
+	if code != ExitUnknown || out["retrySafe"] != false || uploadPosts != 1 {
+		t.Fatalf("expected ExitUnknown with 1 POST only, code=%d posts=%d out=%v", code, uploadPosts, out)
+	}
+	nextCmd := out["nextCommand"].([]any)
+	if len(nextCmd) < 5 || nextCmd[1] != "recover" || nextCmd[4] != "--upload-key" {
+		t.Fatalf("unexpected recover nextCommand: %v", nextCmd)
+	}
+
+	// Once server converges to committed, recover --upload-key succeeds read-only.
+	mu.Lock()
+	uploadStatus = "committed"
+	mu.Unlock()
+	code, out, _ = runCLI(t, env, "recover", "--sandbox", sbxID, "--upload-key", "up_slow_01")
+	if code != ExitOK || out["receipt"].(map[string]any)["status"] != "committed" || uploadPosts != 1 {
+		t.Fatalf("recover --upload-key failed: code=%d posts=%d out=%v", code, uploadPosts, out)
+	}
+}
+
+func TestLogsMultiSlicePaginationAndGone410(t *testing.T) {
+	fullLog := []byte("chunk-one|chunk-two|chunk-three")
+	goneMode := false
+	sbxID := "44444444-4444-4444-8444-444444444444"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if goneMode {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusGone)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{"code": "SANDBOX_CONTENT_UNAVAILABLE", "message": "sandbox terminated", "status": 410},
+			})
+			return
+		}
+		var off int64
+		_, _ = fmt.Sscan(r.URL.Query().Get("offset"), &off)
+		var maxB int64 = 10
+		if raw := r.URL.Query().Get("maxBytes"); raw != "" {
+			_, _ = fmt.Sscan(raw, &maxB)
+		}
+		end := off + maxB
+		if end > int64(len(fullLog)) {
+			end = int64(len(fullLog))
+		}
+		slice := fullLog[off:end]
+		sum := sha256.Sum256(slice)
+		w.Header().Set("X-AP-Stream", "stdout")
+		w.Header().Set("X-AP-Offset", fmt.Sprintf("%d", off))
+		w.Header().Set("X-AP-Next-Offset", fmt.Sprintf("%d", end))
+		w.Header().Set("X-AP-Total-Bytes", fmt.Sprintf("%d", len(fullLog)))
+		w.Header().Set("X-AP-Emitted-Bytes", fmt.Sprintf("%d", len(fullLog)))
+		w.Header().Set("X-AP-Truncated", "false")
+		w.Header().Set("X-AP-EOF", fmt.Sprintf("%t", end == int64(len(fullLog))))
+		w.Header().Set("X-AP-Slice-SHA256", hex.EncodeToString(sum[:]))
+		w.Header().Set("X-AP-Source", "sandbox")
+		_, _ = w.Write(slice)
+	}))
+	defer srv.Close()
+
+	env := map[string]string{"AP_BASE_URL": srv.URL, "AP_SANDBOX_TOKEN": "tok"}
+	outFile := filepath.Join(t.TempDir(), "full.log")
+	code, out, _ := runCLI(t, env, "logs", "--sandbox", sbxID, "--exec", "ex-1", "--max-bytes", "10", "--out", outFile)
+	if code != ExitOK || out["slices"].(float64) != 4 || out["bytesWritten"].(float64) != float64(len(fullLog)) {
+		t.Fatalf("multi-slice logs --out failed: code=%d out=%v", code, out)
+	}
+	got, err := os.ReadFile(outFile)
+	if err != nil || string(got) != string(fullLog) {
+		t.Fatalf("log file mismatch: got=%q err=%v", string(got), err)
+	}
+
+	// 410 SANDBOX_CONTENT_UNAVAILABLE maps cleanly to ExitGone (6)
+	goneMode = true
+	code, out, _ = runCLI(t, env, "logs", "--sandbox", sbxID, "--exec", "ex-1")
+	if code != ExitGone || out["category"] != "gone" {
+		t.Fatalf("expected ExitGone on 410, got code=%d out=%v", code, out)
+	}
+}
+
+func TestParallelMultiAgentCLIJournalIsolation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		zero := 0
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(apclient.SandboxExecView{
+			ExecID: "ex-" + r.Header.Get("Idempotency-Key"),
+			OpKey:  r.Header.Get("Idempotency-Key"),
+			Status: "succeeded", Source: "sandbox", ExitCode: &zero,
+		})
+	}))
+	defer srv.Close()
+
+	stateDir := t.TempDir()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			env := map[string]string{
+				"AP_BASE_URL":          srv.URL,
+				"AP_SANDBOX_TOKEN":     "tok-parallel",
+				"AP_SANDBOX_STATE_DIR": stateDir,
+			}
+			sbx := fmt.Sprintf("55555555-5555-4555-8555-%012d", idx)
+			code, out, _ := runCLI(t, env, "exec", "--sandbox", sbx, "--", "echo", fmt.Sprintf("%d", idx))
+			if code != ExitOK || out["ok"] != true {
+				t.Errorf("worker %d failed: code=%d out=%v", idx, code, out)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	code, out, _ := runCLI(t, map[string]string{"AP_BASE_URL": srv.URL, "AP_SANDBOX_STATE_DIR": stateDir}, "recover", "--list")
+	if code != ExitOK || out["count"].(float64) != 8 {
+		t.Fatalf("expected 8 isolated parallel journal records, got code=%d out=%v", code, out)
+	}
+}
+
+func TestProfileCLIAndPrecedenceAndSkillTargets(t *testing.T) {
+	fake := newFakeAPServer(t)
+	cfgPath := filepath.Join(t.TempDir(), "profiles.json")
+	stateDir := t.TempDir()
+
+	// 1. profile set --default
+	code, out, _ := runCLI(t, map[string]string{"AP_SANDBOX_CONFIG": cfgPath},
+		"profile", "set", "--name", "staging",
+		"--base-url", fake.server.URL,
+		"--token-env", "STAGING_SBX_TOKEN",
+		"--default-template", "linux-dev",
+		"--default",
+	)
+	if code != ExitOK || out["defaultProfile"] != "staging" {
+		t.Fatalf("profile set failed: code=%d out=%v", code, out)
+	}
+
+	// 2. doctor works using default profile WITHOUT AP_BASE_URL or AP_SANDBOX_TOKEN set
+	code, out, _ = runCLI(t, map[string]string{
+		"AP_SANDBOX_CONFIG":    cfgPath,
+		"AP_SANDBOX_STATE_DIR": stateDir,
+		"STAGING_SBX_TOKEN":    fake.expectedToken,
+	}, "doctor")
+	if code != ExitOK || out["ok"] != true {
+		t.Fatalf("doctor via default profile failed: code=%d out=%v", code, out)
+	}
+
+	// 3. create inherits defaultTemplate from profile when --template omitted
+	code, out, _ = runCLI(t, map[string]string{
+		"AP_SANDBOX_CONFIG":    cfgPath,
+		"AP_SANDBOX_STATE_DIR": stateDir,
+		"STAGING_SBX_TOKEN":    fake.expectedToken,
+	}, "create", "--network", "none")
+	if code != ExitOK || out["ok"] != true {
+		t.Fatalf("create via profile defaultTemplate failed: code=%d out=%v", code, out)
+	}
+
+	// 4. Explicit missing --profile fails closed
+	code, _, _ = runCLI(t, map[string]string{"AP_SANDBOX_CONFIG": cfgPath, "STAGING_SBX_TOKEN": fake.expectedToken},
+		"doctor", "--profile", "nonexistent")
+	if code != ExitInvalidArg {
+		t.Fatalf("expected ExitInvalidArg on missing --profile, got %d", code)
+	}
+
+	// 5. profile list and remove
+	code, out, _ = runCLI(t, map[string]string{"AP_SANDBOX_CONFIG": cfgPath}, "profile", "list")
+	if code != ExitOK || out["count"].(float64) != 1 {
+		t.Fatalf("profile list failed: code=%d out=%v", code, out)
+	}
+	code, out, _ = runCLI(t, map[string]string{"AP_SANDBOX_CONFIG": cfgPath}, "profile", "remove", "--name", "staging")
+	if code != ExitOK || out["removed"] != "staging" {
+		t.Fatalf("profile remove failed: code=%d out=%v", code, out)
+	}
+
+	// 6. Skill target resolution validates all supported targets and rejects mutual exclusion
+	for _, tgt := range []string{"agents", "codex", "omp", "pi", "claude"} {
+		dir, resolved, err := resolveSkillDir(tgt, "")
+		if err != nil || resolved != tgt || !strings.HasSuffix(filepath.ToSlash(dir), "/skills/apsbx") {
+			t.Errorf("resolveSkillDir(%q) = (%q, %q, %v)", tgt, dir, resolved, err)
+		}
+	}
+	if _, _, err := resolveSkillDir("codex", "/tmp/custom"); err == nil {
+		t.Error("expected error when both --target and --dir specified")
+	}
+	if _, _, err := resolveSkillDir("unknown-host", ""); err == nil {
+		t.Error("expected error on unknown --target")
+	}
+}

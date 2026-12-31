@@ -519,6 +519,9 @@ func (a *App) cmdHistory(ctx context.Context, cf CommonFlags, args []string) int
 	if err != nil {
 		return a.emitError("history", err, errorHint{SandboxID: sandboxID})
 	}
+	if list.Items == nil {
+		list.Items = []apclient.SandboxExecView{}
+	}
 	return a.emitSuccess(map[string]any{
 		"ok":         true,
 		"op":         "history",

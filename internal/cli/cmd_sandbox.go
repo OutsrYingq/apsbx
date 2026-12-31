@@ -44,6 +44,11 @@ func (a *App) cmdCreate(ctx context.Context, cf CommonFlags, args []string) int 
 	}
 	template = strings.TrimSpace(template)
 	if template == "" {
+		if prof, pErr := a.resolveActiveProfile(cf); pErr == nil && prof != nil {
+			template = strings.TrimSpace(prof.DefaultTemplate)
+		}
+	}
+	if template == "" {
 		return a.emitUsageError("create", "--template is required")
 	}
 	if network != "" && !isValidNetwork(network) {
@@ -246,6 +251,9 @@ func (a *App) cmdList(ctx context.Context, cf CommonFlags, args []string) int {
 	})
 	if err != nil {
 		return a.emitError("list", err, errorHint{})
+	}
+	if res.Items == nil {
+		res.Items = []apclient.SandboxView{}
 	}
 	return a.emitSuccess(map[string]any{
 		"ok":         true,

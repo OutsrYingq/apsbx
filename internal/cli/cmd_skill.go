@@ -32,33 +32,57 @@ func (a *App) cmdSkill(_ context.Context, args []string) int {
 	}
 }
 
-func defaultSkillDir() (string, error) {
+func resolveSkillDir(target, explicitDir string) (string, string, error) {
+	target = strings.TrimSpace(strings.ToLower(target))
+	explicitDir = strings.TrimSpace(explicitDir)
+	if target != "" && explicitDir != "" {
+		return "", "", errors.New("cannot specify both --target and --dir")
+	}
+	if explicitDir != "" {
+		return explicitDir, "custom", nil
+	}
+	if target == "" {
+		target = "agents"
+	}
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {
-		return "", errors.New("cannot determine user home directory; pass --dir explicitly")
+		return "", "", errors.New("cannot determine user home directory; pass --dir explicitly")
 	}
-	return filepath.Join(home, ".agents", "skills", "apsbx"), nil
+	switch target {
+	case "agents":
+		return filepath.Join(home, ".agents", "skills", "apsbx"), "agents", nil
+	case "codex":
+		return filepath.Join(home, ".codex", "skills", "apsbx"), "codex", nil
+	case "omp":
+		return filepath.Join(home, ".omp", "agent", "skills", "apsbx"), "omp", nil
+	case "pi":
+		return filepath.Join(home, ".pi", "agent", "skills", "apsbx"), "pi", nil
+	case "claude":
+		return filepath.Join(home, ".claude", "skills", "apsbx"), "claude", nil
+	default:
+		return "", "", fmt.Errorf("unknown --target %q: expected agents, codex, omp, pi, or claude", target)
+	}
 }
 
 func (a *App) cmdSkillInstall(args []string) int {
 	var (
+		target    string
 		targetDir string
 		overwrite bool
 	)
 	fsFlags := a.newSubFlagSet("skill install", nil)
-	fsFlags.StringVar(&targetDir, "dir", "", "Target skill directory (default: ~/.agents/skills/apsbx)")
+	fsFlags.StringVar(&target, "target", "", "Host agent target: agents (default) | codex | omp | pi | claude")
+	fsFlags.StringVar(&targetDir, "dir", "", "Custom target skill directory (overrides --target)")
 	fsFlags.BoolVar(&overwrite, "overwrite", false, "Overwrite existing differing files in target directory")
 
 	if ok, code := a.parseSubFlags("skill", fsFlags, args, false); !ok {
 		return code
 	}
-	if strings.TrimSpace(targetDir) == "" {
-		var err error
-		targetDir, err = defaultSkillDir()
-		if err != nil {
-			return a.emitUsageError("skill", err.Error())
-		}
+	resolvedDir, resolvedTarget, err := resolveSkillDir(target, targetDir)
+	if err != nil {
+		return a.emitUsageError("skill", err.Error())
 	}
+	targetDir = resolvedDir
 
 	embeddedFiles, err := collectEmbeddedSkillFiles()
 	if err != nil {
@@ -100,6 +124,7 @@ func (a *App) cmdSkillInstall(args []string) int {
 		"ok":        true,
 		"op":        "skill_install",
 		"version":   Version,
+		"target":    resolvedTarget,
 		"dir":       targetDir,
 		"written":   written,
 		"unchanged": unchanged,
@@ -107,20 +132,22 @@ func (a *App) cmdSkillInstall(args []string) int {
 }
 
 func (a *App) cmdSkillStatus(args []string) int {
-	var targetDir string
+	var (
+		target    string
+		targetDir string
+	)
 	fsFlags := a.newSubFlagSet("skill status", nil)
-	fsFlags.StringVar(&targetDir, "dir", "", "Target skill directory (default: ~/.agents/skills/apsbx)")
+	fsFlags.StringVar(&target, "target", "", "Host agent target: agents (default) | codex | omp | pi | claude")
+	fsFlags.StringVar(&targetDir, "dir", "", "Custom target skill directory (overrides --target)")
 
 	if ok, code := a.parseSubFlags("skill", fsFlags, args, false); !ok {
 		return code
 	}
-	if strings.TrimSpace(targetDir) == "" {
-		var err error
-		targetDir, err = defaultSkillDir()
-		if err != nil {
-			return a.emitUsageError("skill", err.Error())
-		}
+	resolvedDir, resolvedTarget, err := resolveSkillDir(target, targetDir)
+	if err != nil {
+		return a.emitUsageError("skill", err.Error())
 	}
+	targetDir = resolvedDir
 
 	embeddedFiles, err := collectEmbeddedSkillFiles()
 	if err != nil {
@@ -148,6 +175,7 @@ func (a *App) cmdSkillStatus(args []string) int {
 		"ok":        true,
 		"op":        "skill_status",
 		"version":   Version,
+		"target":    resolvedTarget,
 		"dir":       targetDir,
 		"installed": len(missing) == 0 && len(modified) == 0,
 		"matched":   matched,
