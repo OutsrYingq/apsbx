@@ -69,7 +69,13 @@ apsbx exec --sandbox <id> --cwd /work/workspace --timeout 1200 --inject-gateway 
 1. Confirm `exec.status == "succeeded"` and `exec.exitCode == 0`.
 2. Download `/work/outputs/round-001.md`, `/work/outputs/round-001.jsonl`, and `/work/outputs/changes-001.patch` (or `apsbx export --sandbox <id> --path outputs --out-dir ./sandbox-outputs`).
 3. Inspect `round-001.jsonl` to confirm no `turn.failed` event occurred and extract the explicit `thread_id` for any follow-up turn.
-   - Note: if a target Codex version's inner sandbox restricts writes outside `/work/workspace`, write to `/work/workspace/.ap-out/round-001.md` (pre-creating the directory) instead of disabling inner isolation.
+
+## PSA `restricted` & Codex Inner Sandbox Notes
+
+- **Never put system Debian `bwrap` (`/usr/bin/bwrap`) on `PATH`** inside an AP Sandbox image; it interferes with Codex's bundled-bwrap nested fallback detection.
+- In a Kubernetes PSA `restricted` (`RuntimeDefault`) pod, Codex's inner Linux sandbox (`CLONE_NEWUSER` / `bwrap` / Landlock) can hit `EPERM` or block writes outside `/work/workspace`:
+  - If only `/work/outputs` writes are blocked by inner `workspace-write`, you can write to `/work/workspace/.ap-out/round-001.md` (pre-creating the directory) without disabling the inner sandbox.
+  - If shell tool calls fail with user namespace `EPERM` / `bwrap` errors, **inform the user** about the PSA `restricted` conflict and outer Pod isolation boundary; once the user explicitly confirms, disable Codex's inner sandbox for that run by passing `--dangerously-bypass-approvals-and-sandbox` (or setting `sandbox_mode = "danger-full-access"` in `/work/inputs/codex-home/config.toml`). Never enable this flag silently without user confirmation.
 
 ## 5. Follow-Up Round (Explicit `thread_id` Resume)
 

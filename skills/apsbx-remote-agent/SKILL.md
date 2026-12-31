@@ -31,7 +31,19 @@ Hard rules:
 Load the matching reference before building commands—do **not** guess CLI flags:
 - **Codex CLI** (`0.179.0` verified): [references/codex.md](references/codex.md)
 - **OMP** (`@oh-my-pi/pi-coding-agent@19.8.9` + Bun `1.5.0` verified): [references/omp.md](references/omp.md)
-- **Pi CLI or another Agent / newer version**: run `apsbx exec ... -- <agent> --help` and a 10-second `"Reply with exactly: OK"` smoke test first to verify writable state paths, config format, non-interactive flags, and gateway protocol compatibility before launching a long coding run. Never disable inner Agent isolation by default.
+- **Pi CLI or another Agent / newer version**: run `apsbx exec ... -- <agent> --help` and a 10-second `"Reply with exactly: OK"` smoke test first to verify writable state paths, config format, non-interactive flags, and gateway protocol compatibility before launching a long coding run.
+
+### Inner Agent Sandbox vs Kubernetes PSA `restricted` (Important)
+
+AP Sandbox pods already run inside Kubernetes **PSA `restricted`** (`allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `seccompProfile: RuntimeDefault`, `readOnlyRootFilesystem: true`, non-root `uid=1000`, and strict `NetworkPolicy`).
+
+Some Agents (notably **Codex CLI**) attempt to spin up an inner Linux sandbox (`bubblewrap` / `CLONE_NEWUSER` user namespaces / Landlock), which can conflict with `RuntimeDefault` (`EPERM`) or block writes outside `/work/workspace` (such as `/work/outputs`).
+
+- **Do not disable an Agent's inner sandbox silently by default.**
+- **When an inner-sandbox conflict occurs** (`EPERM`, user namespace / `bwrap` failure, or inner sandbox rejecting `/work/outputs` / `/work/cache`):
+  1. Do **not** retry the same failing invocation in a loop, and never ask to weaken AP's Pod PSA `restricted` baseline.
+  2. Explain clearly to the user that the Agent's inner sandbox conflicts with the Pod's PSA `restricted` (`RuntimeDefault`) boundary while the outer AP Sandbox Pod still enforces container, filesystem, UID, and network isolation.
+  3. **With the user's explicit confirmation**, disable the Agent's inner sandbox for that run (e.g. Codex `--dangerously-bypass-approvals-and-sandbox` or matching `sandbox_mode` in `config.toml`) and proceed cleanly.
 
 ## 3. Full End-to-End Execution Workflow
 
@@ -127,4 +139,5 @@ Before invoking the remote Agent, run one setup `exec` (keep `--inject-gateway` 
 | Model call returns `401` mid-sandbox | AP Gateway restarted and dropped in-memory grant | Do not auto-retry blindly; report to user and start a fresh sandbox if needed |
 | `No space left on device` (`ENOSPC`) | `$HOME` or `/tmp` (256 MiB) filled up | Move tools/caches/downloads to `/work/tools` & `/work/cache`; delete tarballs after extract |
 | Empty `changes-001.patch` | `/work/workspace` had no `.git` baseline before Agent ran | Run the baseline `git init && git add -A && git commit` step before running the Agent |
+| `EPERM` / `bwrap` / user namespace failure | Agent inner sandbox conflicts with Pod PSA `restricted` (`RuntimeDefault`) | Do not loop; explain outer Pod isolation to the user and, after explicit confirmation, disable the Agent's inner sandbox flag/mode |
 | `Bun runtime must be >= 1.4.4` (OMP) | Older Bun binary installed | Upgrade `/work/bin/bun` to `1.5.0+` |
