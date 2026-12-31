@@ -12,7 +12,10 @@
 ## 构建、安装与跨平台打包
 
 ```powershell
-# 本地构建单二进制
+# 从 Go 工具链直接安装
+go install github.com/OutsrYingq/apsbx/cmd/apsbx@latest
+
+# 或本地构建单二进制
 go build -o apsbx.exe ./cmd/apsbx   # Windows
 # go build -o apsbx ./cmd/apsbx     # Linux / macOS
 
@@ -35,10 +38,10 @@ pwsh -File scripts/build-release.ps1 -Version v0.1.0
 
 ```powershell
 # Windows PowerShell
-.\scripts\install.ps1 -Repo "<owner>/apsbx" -Version "v0.1.0" -SkillTarget agents
+.\scripts\install.ps1 -Repo "OutsrYingq/apsbx" -Version "v0.1.0" -SkillTarget agents
 
 # Linux / macOS
-# APSBX_REPO="<owner>/apsbx" APSBX_VERSION="v0.1.0" bash scripts/install.sh
+# APSBX_REPO="OutsrYingq/apsbx" APSBX_VERSION="v0.1.0" bash scripts/install.sh
 ```
 
 ## 快速开始

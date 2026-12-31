@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"apsbx/internal/apclient"
-	"apsbx/internal/journal"
-	"apsbx/internal/profile"
+	"github.com/OutsrYingq/apsbx/internal/apclient"
+	"github.com/OutsrYingq/apsbx/internal/journal"
+	"github.com/OutsrYingq/apsbx/internal/profile"
 )
 
 var (

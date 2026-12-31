@@ -25,7 +25,7 @@ for target in "${TARGETS[@]}"; do
   echo "Building ${BIN} (version=${VERSION})..."
   CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
     go build -trimpath \
-      -ldflags "-s -w -X apsbx/internal/cli.Version=${VERSION}" \
+      -ldflags "-s -w -X github.com/OutsrYingq/apsbx/internal/cli.Version=${VERSION}" \
       -o "$BIN" ./cmd/apsbx
 done
 

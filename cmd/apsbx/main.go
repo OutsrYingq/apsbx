@@ -4,7 +4,7 @@ import (
 	"context"
 	"os"
 
-	"apsbx/internal/cli"
+	"github.com/OutsrYingq/apsbx/internal/cli"
 )
 
 func main() {

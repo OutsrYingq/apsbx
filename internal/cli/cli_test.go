@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"apsbx/internal/apclient"
+	"github.com/OutsrYingq/apsbx/internal/apclient"
 )
 
 type fakeAPServer struct {

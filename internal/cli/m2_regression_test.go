@@ -14,7 +14,7 @@ import (
 	"sync"
 	"testing"
 
-	"apsbx/internal/apclient"
+	"github.com/OutsrYingq/apsbx/internal/apclient"
 )
 
 func TestBusyQueueFullRetrySameKeyAndWriteFencedDelete(t *testing.T) {

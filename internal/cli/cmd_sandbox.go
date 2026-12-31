@@ -8,8 +8,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"apsbx/internal/apclient"
-	"apsbx/internal/journal"
+	"github.com/OutsrYingq/apsbx/internal/apclient"
+	"github.com/OutsrYingq/apsbx/internal/journal"
 )
 
 func (a *App) cmdCreate(ctx context.Context, cf CommonFlags, args []string) int {

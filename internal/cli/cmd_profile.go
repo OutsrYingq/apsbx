@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"apsbx/internal/profile"
+	"github.com/OutsrYingq/apsbx/internal/profile"
 )
 
 func (a *App) cmdProfile(_ context.Context, cf CommonFlags, args []string) int {

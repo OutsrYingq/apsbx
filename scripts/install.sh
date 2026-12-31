@@ -3,15 +3,15 @@ set -euo pipefail
 
 # Verified installer for apsbx (Linux / macOS).
 # Example:
-#   APSBX_REPO="<owner>/apsbx" APSBX_VERSION="v0.1.0" bash scripts/install.sh
+#   APSBX_REPO="OutsrYingq/apsbx" APSBX_VERSION="v0.1.0" bash scripts/install.sh
 
-REPO="${APSBX_REPO:-}"
+REPO="${APSBX_REPO:-OutsrYingq/apsbx}"
 VERSION="${APSBX_VERSION:-latest}"
 INSTALL_DIR="${APSBX_INSTALL_DIR:-${HOME}/.local/bin}"
 SKILL_TARGET="${APSBX_SKILL_TARGET:-agents}"
 
 if [ -z "$REPO" ]; then
-  echo "error: set APSBX_REPO='<owner>/apsbx' (e.g. export APSBX_REPO='your-user/apsbx')" >&2
+  echo "error: set APSBX_REPO='OutsrYingq/apsbx' (e.g. export APSBX_REPO='your-user/apsbx')" >&2
   exit 2
 fi
 

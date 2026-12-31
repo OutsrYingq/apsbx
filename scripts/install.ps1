@@ -1,6 +1,5 @@
 param(
-  [Parameter(Mandatory = $true)]
-  [string]$Repo,
+  [string]$Repo = "OutsrYingq/apsbx",
   [string]$Version = "latest",
   [string]$InstallDir = (Join-Path $HOME ".local\bin"),
   [string]$SkillTarget = "agents"

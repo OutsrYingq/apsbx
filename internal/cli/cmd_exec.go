@@ -12,8 +12,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"apsbx/internal/apclient"
-	"apsbx/internal/journal"
+	"github.com/OutsrYingq/apsbx/internal/apclient"
+	"github.com/OutsrYingq/apsbx/internal/journal"
 )
 
 const (

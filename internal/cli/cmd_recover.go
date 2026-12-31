@@ -4,7 +4,7 @@ import (
 	"context"
 	"strings"
 
-	"apsbx/internal/journal"
+	"github.com/OutsrYingq/apsbx/internal/journal"
 )
 
 func (a *App) cmdRecover(ctx context.Context, cf CommonFlags, args []string) int {

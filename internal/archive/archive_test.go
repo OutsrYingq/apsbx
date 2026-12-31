@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"apsbx/internal/apclient"
+	"github.com/OutsrYingq/apsbx/internal/apclient"
 )
 
 func TestPackDirSecretAndGitignoreExclusions(t *testing.T) {

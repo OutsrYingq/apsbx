@@ -11,8 +11,8 @@ import (
 	"sort"
 	"strings"
 
-	"apsbx/internal/apclient"
-	"apsbx/skills"
+	"github.com/OutsrYingq/apsbx/internal/apclient"
+	"github.com/OutsrYingq/apsbx/skills"
 )
 
 func (a *App) cmdSkill(_ context.Context, args []string) int {

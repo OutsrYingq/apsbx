@@ -25,7 +25,7 @@ foreach ($t in $targets) {
   $env:CGO_ENABLED = "0"
   $env:GOOS = $t.OS
   $env:GOARCH = $t.Arch
-  go build -trimpath -ldflags "-s -w -X apsbx/internal/cli.Version=$Version" -o $outPath ./cmd/apsbx
+  go build -trimpath -ldflags "-s -w -X github.com/OutsrYingq/apsbx/internal/cli.Version=$Version" -o $outPath ./cmd/apsbx
   if ($LASTEXITCODE -ne 0) {
     throw "go build failed for $name"
   }

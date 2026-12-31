@@ -9,7 +9,7 @@ import (
 	"net"
 	"strings"
 
-	"apsbx/internal/apclient"
+	"github.com/OutsrYingq/apsbx/internal/apclient"
 )
 
 const (
