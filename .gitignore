@@ -1,0 +1,22 @@
+# Binaries
+/apsbx
+/apsbx.exe
+/bin/
+/dist/
+
+# Test & coverage outputs
+*.test
+*.out
+coverage.*
+
+# Local IDE / OS files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Local secrets & runtime state
+.env
+.env.*
+*.pem
+*.key
