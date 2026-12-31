@@ -66,37 +66,15 @@ func resolveSkillRoot(target, explicitDir string) (string, string, error) {
 	}
 }
 
-func resolveSelectedSkills(raw string) ([]string, error) {
-	valid := map[string]bool{}
-	all := make([]string, 0, len(skills.Catalog))
-	for _, meta := range skills.Catalog {
-		valid[meta.Name] = true
-		all = append(all, meta.Name)
-	}
-	raw = strings.TrimSpace(raw)
-	if raw == "" || strings.EqualFold(raw, "all") {
-		return all, nil
-	}
-	parts := strings.Split(raw, ",")
-	seen := map[string]bool{}
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		name := strings.TrimSpace(p)
-		if name == "" {
-			continue
-		}
-		if !valid[name] {
-			return nil, fmt.Errorf("unknown skill %q (available: %s)", name, strings.Join(all, ", "))
-		}
-		if !seen[name] {
-			seen[name] = true
-			out = append(out, name)
+func detectLegacySkills(rootDir string) []string {
+	found := []string{}
+	for _, name := range skills.LegacySkillNames {
+		p := filepath.Join(rootDir, name)
+		if info, err := os.Stat(p); err == nil && info.IsDir() {
+			found = append(found, name)
 		}
 	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("no valid skills specified (available: %s)", strings.Join(all, ", "))
-	}
-	return out, nil
+	return found
 }
 
 func (a *App) cmdSkillList(args []string) int {
@@ -104,25 +82,18 @@ func (a *App) cmdSkillList(args []string) int {
 	if ok, code := a.parseSubFlags("skill", fsFlags, args, false); !ok {
 		return code
 	}
-	items := make([]map[string]any, 0, len(skills.Catalog))
-	for _, meta := range skills.Catalog {
-		files, err := collectEmbeddedSkillFiles(meta.Name)
-		if err != nil {
-			return a.emitError("skill", err, errorHint{})
-		}
-		items = append(items, map[string]any{
-			"name":        meta.Name,
-			"summary":     meta.Summary,
-			"recommended": meta.Recommended,
-			"files":       sortedMapKeys(files),
-		})
+	files, err := collectEmbeddedSkillFiles()
+	if err != nil {
+		return a.emitError("skill", err, errorHint{})
 	}
 	return a.emitSuccess(map[string]any{
 		"ok":      true,
 		"op":      "skill_list",
 		"version": Version,
-		"items":   items,
-		"count":   len(items),
+		"skill":   skills.SkillName,
+		"summary": "Unified AP Sandbox abstraction-layer Skill: recon, consultative proposal/battle, and full-loop execution (remote Agent, direct exec, setup, recovery).",
+		"files":   sortedMapKeys(files),
+		"count":   len(files),
 	})
 }
 
@@ -130,14 +101,14 @@ func (a *App) cmdSkillInstall(args []string) int {
 	var (
 		target      string
 		targetDir   string
-		skillsParam string
 		overwrite   bool
+		pruneLegacy bool
 	)
 	fsFlags := a.newSubFlagSet("skill install", nil)
 	fsFlags.StringVar(&target, "target", "", "Host agent target: agents (default) | codex | omp | pi | claude")
 	fsFlags.StringVar(&targetDir, "dir", "", "Custom host skills root directory (overrides --target)")
-	fsFlags.StringVar(&skillsParam, "skills", "all", "Comma-separated skills to install (default: all)")
-	fsFlags.BoolVar(&overwrite, "overwrite", false, "Overwrite existing differing files in target directories")
+	fsFlags.BoolVar(&overwrite, "overwrite", false, "Overwrite existing differing files inside <root>/apsbx")
+	fsFlags.BoolVar(&pruneLegacy, "prune-legacy", false, "Remove deprecated split skill folders (apsbx-setup, apsbx-remote-agent, apsbx-recover) from <root>")
 
 	if ok, code := a.parseSubFlags("skill", fsFlags, args, false); !ok {
 		return code
@@ -146,80 +117,80 @@ func (a *App) cmdSkillInstall(args []string) int {
 	if err != nil {
 		return a.emitUsageError("skill", err.Error())
 	}
-	selected, err := resolveSelectedSkills(skillsParam)
+
+	embeddedFiles, err := collectEmbeddedSkillFiles()
 	if err != nil {
-		return a.emitUsageError("skill", err.Error())
+		return a.emitError("skill", err, errorHint{})
 	}
 
-	// Collect all files across selected skills and pre-check overwrite conflicts before writing anything.
-	allFiles := make(map[string]map[string][]byte, len(selected))
-	for _, name := range selected {
-		files, err := collectEmbeddedSkillFiles(name)
-		if err != nil {
-			return a.emitError("skill", err, errorHint{})
-		}
-		allFiles[name] = files
-		if !overwrite {
-			skillDir := filepath.Join(rootDir, name)
-			for rel, content := range files {
-				dst := filepath.Join(skillDir, filepath.FromSlash(rel))
-				existing, err := os.ReadFile(dst)
-				if err == nil && !bytes.Equal(existing, content) {
-					return a.emitError("skill", fmt.Errorf("%w: %s differs from embedded skill %q (pass --overwrite to update)", apclient.ErrLocalExists, dst, name), errorHint{})
-				}
+	skillDir := filepath.Join(rootDir, skills.SkillName)
+	if !overwrite {
+		for rel, content := range embeddedFiles {
+			dst := filepath.Join(skillDir, filepath.FromSlash(rel))
+			existing, err := os.ReadFile(dst)
+			if err == nil && !bytes.Equal(existing, content) {
+				return a.emitError("skill", fmt.Errorf("%w: %s differs from embedded skill (pass --overwrite to update)", apclient.ErrLocalExists, dst), errorHint{})
 			}
 		}
+	}
+
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		return a.emitError("skill", err, errorHint{})
 	}
 
 	written := []string{}
 	unchanged := []string{}
-	installedDirs := map[string]string{}
-
-	for _, name := range selected {
-		skillDir := filepath.Join(rootDir, name)
-		if err := os.MkdirAll(skillDir, 0o755); err != nil {
+	for _, rel := range sortedMapKeys(embeddedFiles) {
+		content := embeddedFiles[rel]
+		dst := filepath.Join(skillDir, filepath.FromSlash(rel))
+		if existing, err := os.ReadFile(dst); err == nil && bytes.Equal(existing, content) {
+			unchanged = append(unchanged, rel)
+			continue
+		}
+		if err := writeBytesAtomic(dst, content, true); err != nil {
 			return a.emitError("skill", err, errorHint{})
 		}
-		installedDirs[name] = skillDir
-		files := allFiles[name]
-		for _, rel := range sortedMapKeys(files) {
-			content := files[rel]
-			dst := filepath.Join(skillDir, filepath.FromSlash(rel))
-			displayRel := name + "/" + rel
-			if existing, err := os.ReadFile(dst); err == nil && bytes.Equal(existing, content) {
-				unchanged = append(unchanged, displayRel)
-				continue
-			}
-			if err := writeBytesAtomic(dst, content, true); err != nil {
-				return a.emitError("skill", err, errorHint{})
-			}
-			written = append(written, displayRel)
-		}
+		written = append(written, rel)
 	}
 
-	return a.emitSuccess(map[string]any{
-		"ok":        true,
-		"op":        "skill_install",
-		"version":   Version,
-		"target":    resolvedTarget,
-		"rootDir":   rootDir,
-		"skills":    selected,
-		"dirs":      installedDirs,
-		"written":   written,
-		"unchanged": unchanged,
-	})
+	prunedLegacy := []string{}
+	legacyFound := detectLegacySkills(rootDir)
+	if pruneLegacy && len(legacyFound) > 0 {
+		for _, name := range legacyFound {
+			if err := os.RemoveAll(filepath.Join(rootDir, name)); err != nil {
+				return a.emitError("skill", fmt.Errorf("prune legacy skill %q: %w", name, err), errorHint{})
+			}
+			prunedLegacy = append(prunedLegacy, name)
+		}
+		legacyFound = []string{}
+	}
+
+	out := map[string]any{
+		"ok":                   true,
+		"op":                   "skill_install",
+		"version":              Version,
+		"target":               resolvedTarget,
+		"rootDir":              rootDir,
+		"dir":                  skillDir,
+		"written":              written,
+		"unchanged":            unchanged,
+		"legacySkillsDetected": legacyFound,
+		"prunedLegacy":         prunedLegacy,
+	}
+	if len(legacyFound) > 0 {
+		out["hint"] = "Deprecated split skill directories detected; re-run with --prune-legacy to avoid duplicate skill loading."
+	}
+	return a.emitSuccess(out)
 }
 
 func (a *App) cmdSkillStatus(args []string) int {
 	var (
-		target      string
-		targetDir   string
-		skillsParam string
+		target    string
+		targetDir string
 	)
 	fsFlags := a.newSubFlagSet("skill status", nil)
 	fsFlags.StringVar(&target, "target", "", "Host agent target: agents (default) | codex | omp | pi | claude")
 	fsFlags.StringVar(&targetDir, "dir", "", "Custom host skills root directory (overrides --target)")
-	fsFlags.StringVar(&skillsParam, "skills", "all", "Comma-separated skills to inspect (default: all)")
 
 	if ok, code := a.parseSubFlags("skill", fsFlags, args, false); !ok {
 		return code
@@ -228,63 +199,53 @@ func (a *App) cmdSkillStatus(args []string) int {
 	if err != nil {
 		return a.emitUsageError("skill", err.Error())
 	}
-	selected, err := resolveSelectedSkills(skillsParam)
+
+	embeddedFiles, err := collectEmbeddedSkillFiles()
 	if err != nil {
-		return a.emitUsageError("skill", err.Error())
+		return a.emitError("skill", err, errorHint{})
 	}
 
-	allInstalled := true
-	perSkill := make([]map[string]any, 0, len(selected))
-	for _, name := range selected {
-		files, err := collectEmbeddedSkillFiles(name)
-		if err != nil {
-			return a.emitError("skill", err, errorHint{})
+	skillDir := filepath.Join(rootDir, skills.SkillName)
+	matched := []string{}
+	missing := []string{}
+	modified := []string{}
+	for _, rel := range sortedMapKeys(embeddedFiles) {
+		dst := filepath.Join(skillDir, filepath.FromSlash(rel))
+		existing, err := os.ReadFile(dst)
+		if errors.Is(err, os.ErrNotExist) {
+			missing = append(missing, rel)
+			continue
 		}
-		skillDir := filepath.Join(rootDir, name)
-		matched := []string{}
-		missing := []string{}
-		modified := []string{}
-		for _, rel := range sortedMapKeys(files) {
-			dst := filepath.Join(skillDir, filepath.FromSlash(rel))
-			existing, err := os.ReadFile(dst)
-			if errors.Is(err, os.ErrNotExist) {
-				missing = append(missing, rel)
-				continue
-			}
-			if err != nil || !bytes.Equal(existing, files[rel]) {
-				modified = append(modified, rel)
-				continue
-			}
-			matched = append(matched, rel)
+		if err != nil || !bytes.Equal(existing, embeddedFiles[rel]) {
+			modified = append(modified, rel)
+			continue
 		}
-		okOne := len(missing) == 0 && len(modified) == 0
-		if !okOne {
-			allInstalled = false
-		}
-		perSkill = append(perSkill, map[string]any{
-			"name":      name,
-			"dir":       skillDir,
-			"installed": okOne,
-			"matched":   matched,
-			"missing":   missing,
-			"modified":  modified,
-		})
+		matched = append(matched, rel)
 	}
 
-	return a.emitSuccess(map[string]any{
-		"ok":        true,
-		"op":        "skill_status",
-		"version":   Version,
-		"target":    resolvedTarget,
-		"rootDir":   rootDir,
-		"installed": allInstalled,
-		"skills":    perSkill,
-	})
+	legacyFound := detectLegacySkills(rootDir)
+	out := map[string]any{
+		"ok":                   true,
+		"op":                   "skill_status",
+		"version":              Version,
+		"target":               resolvedTarget,
+		"rootDir":              rootDir,
+		"dir":                  skillDir,
+		"installed":            len(missing) == 0 && len(modified) == 0,
+		"matched":              matched,
+		"missing":              missing,
+		"modified":             modified,
+		"legacySkillsDetected": legacyFound,
+	}
+	if len(legacyFound) > 0 {
+		out["hint"] = "Deprecated split skill directories detected; run 'apsbx skill install --overwrite --prune-legacy' to clean them up."
+	}
+	return a.emitSuccess(out)
 }
 
-func collectEmbeddedSkillFiles(skillName string) (map[string][]byte, error) {
+func collectEmbeddedSkillFiles() (map[string][]byte, error) {
 	out := map[string][]byte{}
-	err := fs.WalkDir(skills.FS, skillName, func(p string, d fs.DirEntry, err error) error {
+	err := fs.WalkDir(skills.FS, skills.SkillName, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -295,7 +256,7 @@ func collectEmbeddedSkillFiles(skillName string) (map[string][]byte, error) {
 		if err != nil {
 			return err
 		}
-		rel := strings.TrimPrefix(p, skillName+"/")
+		rel := strings.TrimPrefix(p, skills.SkillName+"/")
 		out[rel] = raw
 		return nil
 	})

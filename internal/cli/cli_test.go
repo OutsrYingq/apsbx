@@ -666,27 +666,37 @@ func TestSecurityGuardsReservedEnvGatewayAndNoTokenFlag(t *testing.T) {
 }
 
 func TestSkillInstallAndStatus(t *testing.T) {
-	// 1. skill list reports all 4 embedded skills
+	// 1. skill list reports unified apsbx skill and its embedded reference modules
 	code, out, _ := runCLI(t, map[string]string{}, "skill", "list")
-	if code != ExitOK || out["count"].(float64) != 4 {
-		t.Fatalf("skill list expected 4 skills: code=%d out=%v", code, out)
+	if code != ExitOK || out["skill"] != "apsbx" || out["count"].(float64) < 10 {
+		t.Fatalf("skill list expected unified apsbx skill with modular refs: code=%d out=%v", code, out)
 	}
 
-	// 2. skill install installs all 4 skills under root/<skill-name>/
+	// 2. skill install installs unified apsbx/ under <root>/apsbx
 	skillRoot := t.TempDir()
 	code, out, _ = runCLI(t, map[string]string{}, "skill", "install", "--dir", skillRoot)
 	if code != ExitOK || out["ok"] != true {
 		t.Fatalf("skill install failed: code=%d out=%v", code, out)
 	}
-	for _, name := range []string{"apsbx", "apsbx-setup", "apsbx-remote-agent", "apsbx-recover"} {
-		mdPath := filepath.Join(skillRoot, name, "SKILL.md")
-		raw, err := os.ReadFile(mdPath)
-		if err != nil {
-			t.Fatalf("expected installed %s: %v", mdPath, err)
-		}
-		// Guard against accidental triggering on ordinary local tasks
-		if !strings.Contains(string(raw), "Do NOT use") {
-			t.Errorf("skill %s SKILL.md missing explicit negative trigger boundary ('Do NOT use')", name)
+	mdPath := filepath.Join(skillRoot, "apsbx", "SKILL.md")
+	raw, err := os.ReadFile(mdPath)
+	if err != nil {
+		t.Fatalf("expected installed %s: %v", mdPath, err)
+	}
+	// Guard against accidental triggering on ordinary local tasks
+	if !strings.Contains(string(raw), "Do NOT use") {
+		t.Error("unified SKILL.md missing explicit negative trigger boundary ('Do NOT use')")
+	}
+	for _, ref := range []string{
+		"references/decision-guide.md",
+		"references/images.md",
+		"references/workflow-remote-agent.md",
+		"references/workflow-direct-exec.md",
+		"references/setup.md",
+		"references/recovery.md",
+	} {
+		if _, err := os.Stat(filepath.Join(skillRoot, "apsbx", filepath.FromSlash(ref))); err != nil {
+			t.Errorf("expected embedded reference %s: %v", ref, err)
 		}
 	}
 
@@ -695,19 +705,31 @@ func TestSkillInstallAndStatus(t *testing.T) {
 		t.Fatalf("skill status expected installed=true: code=%d out=%v", code, out)
 	}
 
-	// 3. Selective install subset
-	subRoot := t.TempDir()
-	code, out, _ = runCLI(t, map[string]string{}, "skill", "install", "--dir", subRoot, "--skills", "apsbx,apsbx-setup")
-	if code != ExitOK || len(out["skills"].([]any)) != 2 {
-		t.Fatalf("selective skill install failed: code=%d out=%v", code, out)
+	// 3. Legacy split skill directories are detected without deleting them, and cleaned only with --prune-legacy
+	legacyDir := filepath.Join(skillRoot, "apsbx-remote-agent")
+	_ = os.MkdirAll(legacyDir, 0o755)
+	_ = os.WriteFile(filepath.Join(legacyDir, "SKILL.md"), []byte("old"), 0o644)
+
+	code, out, _ = runCLI(t, map[string]string{}, "skill", "status", "--dir", skillRoot)
+	if code != ExitOK || len(out["legacySkillsDetected"].([]any)) != 1 {
+		t.Fatalf("expected legacy skill detection, got code=%d out=%v", code, out)
 	}
-	if _, err := os.Stat(filepath.Join(subRoot, "apsbx-remote-agent")); !os.IsNotExist(err) {
-		t.Fatal("unselected skill should not have been installed")
+	// Without --prune-legacy, install preserves legacy dir
+	code, out, _ = runCLI(t, map[string]string{}, "skill", "install", "--dir", skillRoot)
+	if code != ExitOK || len(out["legacySkillsDetected"].([]any)) != 1 {
+		t.Fatalf("install without --prune-legacy must not delete legacy dir: code=%d out=%v", code, out)
+	}
+	// With --prune-legacy, legacy dir is removed cleanly
+	code, out, _ = runCLI(t, map[string]string{}, "skill", "install", "--dir", skillRoot, "--prune-legacy")
+	if code != ExitOK || len(out["prunedLegacy"].([]any)) != 1 {
+		t.Fatalf("install --prune-legacy failed: code=%d out=%v", code, out)
+	}
+	if _, err := os.Stat(legacyDir); !os.IsNotExist(err) {
+		t.Fatal("expected legacy directory to be pruned")
 	}
 
 	// 4. Modify SKILL.md and ensure reinstall refuses without --overwrite
-	skillMD := filepath.Join(skillRoot, "apsbx", "SKILL.md")
-	_ = os.WriteFile(skillMD, []byte("custom user edit\n"), 0o644)
+	_ = os.WriteFile(mdPath, []byte("custom user edit\n"), 0o644)
 	code, out, _ = runCLI(t, map[string]string{}, "skill", "install", "--dir", skillRoot)
 	if code != ExitIntegrityIO || out["errorCode"] != "LOCAL_FILE_EXISTS" {
 		t.Fatalf("expected overwrite refusal on modified skill, got code=%d out=%v", code, out)

@@ -4,16 +4,16 @@
 
 ---
 
-## 场景 1：通用 `node24-dev` 上开 `internet-gateway` 跑容器内 Agent（OMP / Codex）并带回补丁
+## 场景 1：通用基础镜像上开 `internet-gateway` 自由装配并跑容器内 Agent（OMP / Codex / 任意 CLI Agent）
 
 **你对本地 Agent 说的话**：
-> “在 AP Sandbox 里用 `node24-dev` 开 `internet-gateway`，装好 `uv`、`go`、`bun 1.5.0` 和 `omp 19.8.9`，导入我的 `./omp-config/`（`config.yml` 和 `models.yml`），让沙箱里的 OMP 按 `./prompt.txt` 修复问题并输出完整补丁，把结果带回到 `./sandbox-outputs/`。”
+> “在 AP Sandbox 里用集群的通用 Linux 镜像开 `internet-gateway`，帮我装好 `uv`、`go`、`bun 1.5.0` 和 `omp 19.8.9`，导入我的 `./omp-config/`（`config.yml` 和 `models.yml`），让沙箱里的 OMP 按 `./prompt.txt` 修复问题并输出完整补丁，把结果带回到 `./sandbox-outputs/`。”
 
-**核心链路与关键细节（全部来自真实集群实测）**：
+**核心链路与关键细节**：
+- **极高自由度**：不限于某张预制镜像，也不限于 OMP/Codex——在 `internet-gateway` 或 `internet` 模式下可以自由选用任意已登记底包、任意工具版本与任意 CLI Agent（Pi、Claude Code、OpenCode、自定义 Agent 等）。
 - **网络选型**：容器内跑 Agent **绝不选 `none`**；无预装 Agent 镜像且走 AP 网关用 `--network internet-gateway`；若已有预装 Agent 镜像且无需外网则用 `--network gateway-only`；不走 AP 网关直连公网模型才用 `--network internet`（不传 `--inject-gateway`）。
 - **先建基线 commit 再跑 Agent**：`apsbx upload` 默认排除了宿主机 `.git/`，所以在 setup 阶段先在 `/work/workspace` 内做一次临时 `git init && git add -A && git commit -m baseline`，Agent 结束后再用 `git add -N . && git diff > /work/outputs/changes-001.patch`，就能把修改与新增文件完整带回。
-- **版本与协议要点**：`@oh-my-pi/pi-coding-agent@19.8.9` 需要 **Bun `>= 1.4.4`**（实测 `bun 1.5.0` 通过）；AP `baseline-v2.72` 沙箱网关授权 `api: openai-responses`（`openai-completions` 返 `403 protocol_not_allowed`）。
-- 完整脚本见 [skills/apsbx-remote-agent/references/omp.md](../skills/apsbx-remote-agent/references/omp.md) 与 [codex.md](../skills/apsbx-remote-agent/references/codex.md)。
+- **已验证范例参考**：[skills/apsbx/references/workflow-remote-agent.md](../skills/apsbx/references/workflow-remote-agent.md)（通用 Agent 闭环）以及 [agent-omp.md](../skills/apsbx/references/agent-omp.md) / [agent-codex.md](../skills/apsbx/references/agent-codex.md)（范例卡）。
 
 ---
 
@@ -30,7 +30,7 @@ apsbx doctor
 apsbx templates
 
 # 2. 创建联网现场（不传 --inject-gateway）
-$sbx = (apsbx create --template node24-dev --network internet --label task=go-test --wait | ConvertFrom-Json).sandbox.id
+$sbx = (apsbx create --template linux-dev --network internet --label task=go-test --wait | ConvertFrom-Json).sandbox.id
 
 # 3. 预检排秘范围并原子上传到 /work/workspace
 apsbx upload --src . --dry-run
@@ -126,7 +126,7 @@ apsbx delete --sandbox $sbx --wait
 
 ```bash
 # 创建时打最多 8 个精确匹配标签
-ID=$(apsbx create --template node24-dev --network none \
+ID=$(apsbx create --template linux-dev --network none \
   --label batch=nightly-01 --label repo=demo --wait | jq -r '.sandbox.id')
 
 # 断线或另一进程按标签精确找回（多个 --label 为 AND 精确匹配）

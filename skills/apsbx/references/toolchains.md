@@ -1,40 +1,29 @@
-# Zero-Sudo Toolchain Installation Recipes (`/work/tools` & `/work/bin`)
+# Zero-Sudo User-Space Tool Installation Patterns
 
-AP Sandbox containers run as non-root with `readOnlyRootFilesystem: true` and `capabilities.drop: ["ALL"]`. `sudo` and `apt` do not work. Always install into `/work/tools` and `/work/bin`, put caches and temp downloads under `/work/cache`, and delete downloaded tarballs immediately.
+AP Sandbox containers run as non-root with `readOnlyRootFilesystem: true` and `capabilities.drop: ["ALL"]` (`sudo`/`apt` do not work). Under `internet` or `internet-gateway`, you can freely install **any** user-space language, compiler, CLI, or Agent into `/work/tools` and `/work/bin`—the recipes below are common examples, not a fixed menu.
 
-**Best practice for multi-line installs**: write the shell script to a local temp file with LF line endings and run:
-```bash
-apsbx exec --sandbox <id> --cwd /work --timeout 600 --stdin-file ./install.sh --wait -- sh -s
-```
-Keep `--inject-gateway` OFF during tool installation.
+## Universal Rules
 
-## Directory & Env Convention
+1. Put downloads in `/work/cache/dl/`, extract into `/work/tools` or `/work/bin`, and delete tarballs immediately so `$HOME` and `/tmp` (typically 256 MiB) never hit `ENOSPC`.
+2. Avoid upstream `curl | sh` installers that write into `$HOME` unless you redirect their install & cache env vars to `/work/tools` and `/work/cache`.
+3. Write multi-line install scripts to a local LF file and run via `apsbx exec --sandbox <id> --cwd /work --timeout 600 --stdin-file ./install.sh --wait -- sh -s`.
+4. Pass `--env PATH=...` and cache env vars explicitly on every subsequent `exec` (never override `HOME`, `TMPDIR`, or `AP_*`).
 
-Always pass these on every follow-up `exec` that uses installed tools:
-- `--env PATH=/work/bin:/work/tools/go/bin:/usr/local/bin:/usr/bin:/bin`
-- Go: `--env GOCACHE=/work/cache/go-build --env GOPATH=/work/cache/go`
-- Python / `uv`: `--env UV_CACHE_DIR=/work/cache/uv --env UV_PYTHON_INSTALL_DIR=/work/tools/python`
-- Node / npm: `--env npm_config_cache=/work/cache/npm`
-- Bun: `--env BUN_INSTALL=/work/tools/bun --env BUN_INSTALL_CACHE_DIR=/work/cache/bun`
+## Common Examples
 
-Never override `HOME`, `TMPDIR`, or `AP_*` (AP rejects them with `400`).
-
-## 1. Go (pinned official tarball)
-
+### Go (any pinned version)
 ```sh
 set -eu
 mkdir -p /work/tools /work/cache/dl /work/cache/go-build /work/cache/go
 GO_VER="1.24.2"
 curl -fsSL "https://go.dev/dl/go${GO_VER}.linux-amd64.tar.gz" -o /work/cache/dl/go.tgz
-# Verify SHA-256 when pinning strictly:
-# echo "<expected-sha256>  /work/cache/dl/go.tgz" | sha256sum -c -
 tar -C /work/tools -xzf /work/cache/dl/go.tgz
 rm -f /work/cache/dl/go.tgz
 /work/tools/go/bin/go version
 ```
+Follow-up env: `--env PATH=/work/tools/go/bin:/work/bin:/usr/local/bin:/usr/bin:/bin --env GOCACHE=/work/cache/go-build --env GOPATH=/work/cache/go`
 
-## 2. Python + `uv` (no `curl | sh` into `$HOME`)
-
+### Python / `uv` (any pinned version)
 ```sh
 set -eu
 mkdir -p /work/bin /work/tools/python /work/cache/dl /work/cache/uv
@@ -44,29 +33,17 @@ tar -xzf /work/cache/dl/uv.tgz -C /work/cache/dl
 mv /work/cache/dl/uv-x86_64-unknown-linux-gnu/uv /work/cache/dl/uv-x86_64-unknown-linux-gnu/uvx /work/bin/
 chmod +x /work/bin/uv /work/bin/uvx
 rm -rf /work/cache/dl/uv*
-/work/bin/uv --version
 ```
+Follow-up env: `--env UV_CACHE_DIR=/work/cache/uv --env UV_PYTHON_INSTALL_DIR=/work/tools/python`
 
-Run tests with `uv`:
-```bash
-apsbx exec --sandbox <id> --cwd /work/workspace \
-  --env PATH=/work/bin:/usr/local/bin:/usr/bin:/bin \
-  --env UV_CACHE_DIR=/work/cache/uv \
-  --env UV_PYTHON_INSTALL_DIR=/work/tools/python \
-  --wait -- /work/bin/uv run pytest
-```
-
-## 3. Node / npm User-Space Packages
-
+### Node / npm Global CLIs
 ```sh
-set -eu
 mkdir -p /work/tools /work/cache/npm
 npm_config_cache=/work/cache/npm npm install -g --prefix /work/tools <pkg>@<version>
 ```
-Installed binaries land in `/work/tools/bin/`.
+Binaries land in `/work/tools/bin/`.
 
-## 4. Bun (pinned release zip into `/work/bin`)
-
+### Bun (any pinned version)
 ```sh
 set -eu
 mkdir -p /work/bin /work/cache/dl /work/cache/bun
@@ -76,13 +53,7 @@ unzip -qo /work/cache/dl/bun.zip -d /work/cache/dl
 mv /work/cache/dl/bun-linux-x64/bun /work/bin/bun
 chmod +x /work/bin/bun
 rm -rf /work/cache/dl/bun*
-/work/bin/bun --version
 ```
 
-## Space Check Tip
-
-If a multi-toolchain setup feels tight on `/work` (default 4 GiB), check usage at the end of install:
-```sh
-du -sh "$HOME" /tmp /work/tools /work/bin /work/cache
-```
-Clean `/work/cache/npm` or `/work/cache/dl` after install if needed.
+### Rust (user-space `RUSTUP_HOME` & `CARGO_HOME` in `/work`)
+Point `RUSTUP_HOME=/work/tools/rustup` and `CARGO_HOME=/work/tools/cargo` before running `rustup-init -y --no-modify-path`.

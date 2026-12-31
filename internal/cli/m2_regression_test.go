@@ -107,7 +107,7 @@ func TestBusyQueueFullRetrySameKeyAndWriteFencedDelete(t *testing.T) {
 	}
 
 	// 1. 429 SANDBOX_QUEUE_FULL retries with EXACT same createKey
-	code, out, _ := runCLI(t, env, "create", "--template", "node24-dev", "--network", "none")
+	code, out, _ := runCLI(t, env, "create", "--template", "linux-dev", "--network", "none")
 	if code != ExitOK || out["ok"] != true {
 		t.Fatalf("create retry failed: code=%d out=%v", code, out)
 	}

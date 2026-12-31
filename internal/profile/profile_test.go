@@ -22,7 +22,7 @@ func TestStoreSaveLoadAndRejectsRawTokenField(t *testing.T) {
 	p := Profile{
 		BaseURL:         "https://ap.example.internal",
 		TokenEnv:        "AP_DEV_TOKEN",
-		DefaultTemplate: "node24-dev",
+		DefaultTemplate: "linux-dev",
 	}
 	if err := ValidateProfile(p); err != nil {
 		t.Fatalf("ValidateProfile: %v", err)

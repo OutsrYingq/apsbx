@@ -66,25 +66,20 @@ go install github.com/OutsrYingq/apsbx/cmd/apsbx@latest
 # APSBX_REPO="OutsrYingq/apsbx" APSBX_VERSION="latest" bash scripts/install.sh
 ```
 
-### 第 2 步：安装内嵌 4-Skill 套装到宿主 Agent
+### 第 2 步：安装内嵌统一抽象层 Skill（`apsbx`）到宿主 Agent
 
-`apsbx` 二进制内置了 4 个正交 Skill（**全部带严格防误触发边界**——平时本机跑 `go test`/`pytest`/`npm test` 绝不会误触发 `apsbx`）：
-
-| Skill | 职责 | 触发条件 |
-| --- | --- | --- |
-| `apsbx-remote-agent` | 在 AP Sandbox **内部**运行 Codex / OMP / Pi（`gateway-only` / `internet-gateway` / `internet`、基线 diff、长任务等待、多轮续聊与校验带回） | 明确要求在 AP Sandbox 内部跑 Agent |
-| `apsbx` | 在 AP Sandbox 内直接执行命令、装工具、跑测试与无网复验（不启容器内 Agent） | 明确提到 AP Sandbox / `apsbx` 或要求远端临时隔离 Linux 环境跑命令 |
-| `apsbx-setup` | 2 分钟接入配置、权限翻译、10 秒烟测与排障 | 明确要求配置/诊断 `apsbx` 或解决 401/403/422/TLS 报错 |
-| `apsbx-recover` | 断连抢救、退出码 `10`、`writeFenced`、慢传中断与滞留清理 | `apsbx` 操作异常、中断或需要抢救产物 |
+`apsbx` 二进制内置了**唯一统一入口 Skill（`apsbx`）**（含严格防误触发边界——平时本机跑 `go test`/`pytest`/`npm test` 绝不会误触发）：
+- **顶层抽象与 Battle**：你只需用大白话提需求，Agent 会先静默检查你的本地项目与当前 AP 能力/模板，给出主推方案 + 备选方案并与你对齐关键决策（网络/隐私边界、是否跑容器内 Agent、是否现装工具、费用与风险），**不要求你懂底层命令，但也完全透明**；
+- **内部并列完整闭环**：方案定下来后按需加载对应闭环手册（任意 CLI Agent 闭环、直接执行/离线复验闭环、新手接入诊断、断连抢救），不限定预制镜像也不限定只能用 Codex/OMP。
 
 ```powershell
-apsbx skill list                      # 查看内置 4 个 Skill
-apsbx skill install                   # 默认装到 ~/.agents/skills/apsbx*
-apsbx skill install --target codex    # 装到 ~/.codex/skills/apsbx*
-apsbx skill install --target omp      # 装到 ~/.omp/agent/skills/apsbx*
-apsbx skill install --target pi       # 装到 ~/.pi/agent/skills/apsbx*
-apsbx skill install --target claude   # 装到 ~/.claude/skills/apsbx*
-apsbx skill status                    # 检查安装是否与当前 CLI 版本一致
+apsbx skill list                      # 查看内置 Skill 与全部参考模块
+apsbx skill install                   # 默认装到 ~/.agents/skills/apsbx
+apsbx skill install --target codex    # 装到 ~/.codex/skills/apsbx
+apsbx skill install --target omp      # 装到 ~/.omp/agent/skills/apsbx
+apsbx skill install --target pi       # 装到 ~/.pi/agent/skills/apsbx
+apsbx skill install --target claude   # 装到 ~/.claude/skills/apsbx
+apsbx skill status                    # 检查安装状态（若检测到旧版拆分目录会提示用 --prune-legacy 清理）
 ```
 
 ### 第 3 步：配置平台地址与 Caller Key 并自检
@@ -97,7 +92,7 @@ $env:AP_SANDBOX_TOKEN = "<your-caller-key>"
 # $env:AP_CA_FILE = "C:\path\to\ca.pem"
 
 # 方式 B：非敏感 Profile（适合常切多个集群，绝不保存明文 Token）
-apsbx profile set --name dev --base-url https://ap.example.internal --token-env AP_DEV_TOKEN --default-template node24-dev --default
+apsbx profile set --name dev --base-url https://ap.example.internal --token-env AP_DEV_TOKEN --default-template linux-dev --default
 $env:AP_DEV_TOKEN = "<your-caller-key>"
 
 # 验证连通性、可用网络、配额与模板
