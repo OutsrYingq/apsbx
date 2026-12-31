@@ -43,7 +43,7 @@
 | `apsbx delete` | `DELETE /v1/sandboxes/{id}` (+ `GET`) | 幂等释放现场；支持 `--wait` 确认到达 `terminated`/`cancelled` 终态 |
 | `apsbx recover` | `GET /v1/sandbox/create-keys/{k}` / `upload-keys/{k}` / `exec-keys/{k}` | 按键只读查回未知/断连操作结果，或 `--list` 列出本地恢复日志中当前作用域的未决/近期记录 |
 | `apsbx profile` | 本地 | `apsbx profile set\|list\|remove` 管理非敏感连接配置（仅允许 `baseUrl`/`caFile`/`tokenEnv`/`tokenFile`/`defaultTemplate`，反序列化严格拒绝未知字段如 `token`） |
-| `apsbx skill` | 本地 | `apsbx skill install [--target agents\|codex\|omp\|pi\|claude] [--dir <path>] [--overwrite]` 安装内嵌 Skill，`apsbx skill status` 查看安装状态 |
+| `apsbx skill` | 本地 | `apsbx skill list` 查看内置 4-Skill 套装；`apsbx skill install [--target agents\|codex\|omp\|pi\|claude] [--dir <root>] [--skills all\|...] [--overwrite]` 安装套装，`apsbx skill status` 检查各 Skill 状态 |
 
 ## 4. 退出码与错误分类
 

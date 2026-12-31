@@ -666,27 +666,55 @@ func TestSecurityGuardsReservedEnvGatewayAndNoTokenFlag(t *testing.T) {
 }
 
 func TestSkillInstallAndStatus(t *testing.T) {
-	skillDir := filepath.Join(t.TempDir(), "apsbx")
-	code, out, _ := runCLI(t, map[string]string{}, "skill", "install", "--dir", skillDir)
+	// 1. skill list reports all 4 embedded skills
+	code, out, _ := runCLI(t, map[string]string{}, "skill", "list")
+	if code != ExitOK || out["count"].(float64) != 4 {
+		t.Fatalf("skill list expected 4 skills: code=%d out=%v", code, out)
+	}
+
+	// 2. skill install installs all 4 skills under root/<skill-name>/
+	skillRoot := t.TempDir()
+	code, out, _ = runCLI(t, map[string]string{}, "skill", "install", "--dir", skillRoot)
 	if code != ExitOK || out["ok"] != true {
 		t.Fatalf("skill install failed: code=%d out=%v", code, out)
 	}
+	for _, name := range []string{"apsbx", "apsbx-setup", "apsbx-remote-agent", "apsbx-recover"} {
+		mdPath := filepath.Join(skillRoot, name, "SKILL.md")
+		raw, err := os.ReadFile(mdPath)
+		if err != nil {
+			t.Fatalf("expected installed %s: %v", mdPath, err)
+		}
+		// Guard against accidental triggering on ordinary local tasks
+		if !strings.Contains(string(raw), "Do NOT use") {
+			t.Errorf("skill %s SKILL.md missing explicit negative trigger boundary ('Do NOT use')", name)
+		}
+	}
 
-	code, out, _ = runCLI(t, map[string]string{}, "skill", "status", "--dir", skillDir)
+	code, out, _ = runCLI(t, map[string]string{}, "skill", "status", "--dir", skillRoot)
 	if code != ExitOK || out["installed"] != true {
 		t.Fatalf("skill status expected installed=true: code=%d out=%v", code, out)
 	}
 
-	// Modify SKILL.md and ensure reinstall refuses without --overwrite
-	skillMD := filepath.Join(skillDir, "SKILL.md")
+	// 3. Selective install subset
+	subRoot := t.TempDir()
+	code, out, _ = runCLI(t, map[string]string{}, "skill", "install", "--dir", subRoot, "--skills", "apsbx,apsbx-setup")
+	if code != ExitOK || len(out["skills"].([]any)) != 2 {
+		t.Fatalf("selective skill install failed: code=%d out=%v", code, out)
+	}
+	if _, err := os.Stat(filepath.Join(subRoot, "apsbx-remote-agent")); !os.IsNotExist(err) {
+		t.Fatal("unselected skill should not have been installed")
+	}
+
+	// 4. Modify SKILL.md and ensure reinstall refuses without --overwrite
+	skillMD := filepath.Join(skillRoot, "apsbx", "SKILL.md")
 	_ = os.WriteFile(skillMD, []byte("custom user edit\n"), 0o644)
-	code, out, _ = runCLI(t, map[string]string{}, "skill", "install", "--dir", skillDir)
+	code, out, _ = runCLI(t, map[string]string{}, "skill", "install", "--dir", skillRoot)
 	if code != ExitIntegrityIO || out["errorCode"] != "LOCAL_FILE_EXISTS" {
 		t.Fatalf("expected overwrite refusal on modified skill, got code=%d out=%v", code, out)
 	}
 
-	// With --overwrite it updates cleanly
-	code, out, _ = runCLI(t, map[string]string{}, "skill", "install", "--dir", skillDir, "--overwrite")
+	// 5. With --overwrite it updates cleanly
+	code, out, _ = runCLI(t, map[string]string{}, "skill", "install", "--dir", skillRoot, "--overwrite")
 	if code != ExitOK || out["ok"] != true {
 		t.Fatalf("skill install --overwrite failed: code=%d out=%v", code, out)
 	}

@@ -359,15 +359,15 @@ func TestProfileCLIAndPrecedenceAndSkillTargets(t *testing.T) {
 
 	// 6. Skill target resolution validates all supported targets and rejects mutual exclusion
 	for _, tgt := range []string{"agents", "codex", "omp", "pi", "claude"} {
-		dir, resolved, err := resolveSkillDir(tgt, "")
-		if err != nil || resolved != tgt || !strings.HasSuffix(filepath.ToSlash(dir), "/skills/apsbx") {
-			t.Errorf("resolveSkillDir(%q) = (%q, %q, %v)", tgt, dir, resolved, err)
+		dir, resolved, err := resolveSkillRoot(tgt, "")
+		if err != nil || resolved != tgt || !strings.HasSuffix(filepath.ToSlash(dir), "/skills") {
+			t.Errorf("resolveSkillRoot(%q) = (%q, %q, %v)", tgt, dir, resolved, err)
 		}
 	}
-	if _, _, err := resolveSkillDir("codex", "/tmp/custom"); err == nil {
+	if _, _, err := resolveSkillRoot("codex", "/tmp/custom"); err == nil {
 		t.Error("expected error when both --target and --dir specified")
 	}
-	if _, _, err := resolveSkillDir("unknown-host", ""); err == nil {
+	if _, _, err := resolveSkillRoot("unknown-host", ""); err == nil {
 		t.Error("expected error on unknown --target")
 	}
 }

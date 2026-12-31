@@ -318,7 +318,7 @@ Commands:
   delete       Release a sandbox (optional --wait until terminal)
   recover      Inspect lost-receipt operations by key or list local recovery journal
   profile      Manage non-sensitive AP connection profiles (list | set | remove)
-  skill        Install or inspect the embedded Agent Skill (install | status)
+  skill        List, install, or inspect the embedded 4-Skill pack (list | install | status)
   version      Print CLI version and contract baseline
 
 Auth & Transport Environment:

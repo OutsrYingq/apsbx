@@ -1,26 +1,53 @@
-# Offline Verification (`--network none`)
+# Offline Verification Playbook (`--network none`)
 
-Use `--network none` whenever the user requests offline/air-gapped verification or independent re-testing of untrusted outputs.
+Use `--network none` whenever the user requests air-gapped verification, untrusted code execution, or independent re-testing of patches produced elsewhere.
 
-## Strict Boundaries
+## Hard Rules
 
-- Never silently upgrade `none` to `internet` or `gateway-only`.
-- `gateway-only` is **not** offline (it grants controlled model gateway access).
-- A preinstalled language toolchain in an offline template does **not** guarantee third-party project dependencies exist inside the image.
+- **Never** silently upgrade `none` to `internet` or `gateway-only`.
+- `none` blocks DNS (`:53`), all public IPs, and all cluster services including the model gateway. A nested Agent cannot run inside a `none` sandbox (use `gateway-only` for air-gapped nested Agents).
+- Having a compiler preinstalled in a template does **not** mean third-party dependencies are present. If dependencies are missing in `none`, report clearly what offline bundle is needed (`vendor/`, wheelhouse, or offline store) instead of switching networks.
 
-## Preparing Offline Dependencies
+## Supplying Offline Dependencies
 
-Upload dependencies explicitly into `/work/workspace` or `/work/inputs/...` before running tests:
+Upload dependencies into `/work/workspace` (if committed) or `/work/inputs/...` (separate from source):
 
-- **Go**: commit or upload `vendor/` and run `go test -mod=vendor ./...`, or upload a pre-populated module cache to `/work/inputs/gomodcache` and pass `--env GOMODCACHE=/work/inputs/gomodcache --env GOPROXY=off`.
-- **Python**: upload a wheelhouse to `/work/inputs/wheels` and install with `--no-index --find-links /work/inputs/wheels`.
-- **Node**: upload an offline npm/pnpm store to `/work/inputs/npm-store` and run with `--offline`.
+### Go
+- With `vendor/` inside the repo:
+  ```bash
+  apsbx exec --sandbox <id> --cwd /work/workspace \
+    --env GOPROXY=off --env GOCACHE=/work/cache/go-build \
+    --wait -- go test -mod=vendor ./...
+  ```
+- With an uploaded module cache (`/work/inputs/gomodcache`):
+  ```bash
+  apsbx upload --sandbox <id> --src ./offline-gomodcache --dest /work/inputs/gomodcache
+  apsbx exec --sandbox <id> --cwd /work/workspace \
+    --env GOMODCACHE=/work/inputs/gomodcache --env GOPROXY=off --env GOCACHE=/work/cache/go-build \
+    --wait -- go test ./...
+  ```
 
-## Independent Re-Verification Pattern
+### Python
+```bash
+apsbx upload --sandbox <id> --src ./wheelhouse --dest /work/inputs/wheels
+apsbx exec --sandbox <id> --cwd /work/workspace \
+  --env UV_CACHE_DIR=/work/cache/uv \
+  --wait -- sh -lc 'python3 -m venv /work/tools/venv && /work/tools/venv/bin/pip install --no-index --find-links /work/inputs/wheels -r requirements.txt && /work/tools/venv/bin/pytest'
+```
 
-If you assembled dependencies or generated patches in a networked or gateway-enabled sandbox:
+### Node / npm
+Upload a pre-populated offline cache to `/work/inputs/npm-cache` and run:
+```bash
+apsbx exec --sandbox <id> --cwd /work/workspace \
+  --env npm_config_cache=/work/inputs/npm-cache \
+  --wait -- npm ci --offline
+```
 
-1. Export/download only the verified source + patch artifacts to the host.
+## Independent Patch Re-Verification Pattern
+
+When re-verifying code or patches generated in a networked or gateway-enabled sandbox:
+1. Export/download only the patch or clean source artifacts to a host folder.
 2. Create a **new** sandbox with `--network none`.
-3. Upload the clean source, trusted tests, and patch (never credentials or prior agent home directories).
-4. Run bounded tests and report process exit code, artifact delivery, and test pass/fail separately.
+3. Upload the trusted clean base repo + trusted test suite to `/work/workspace`, and upload the patch to `/work/inputs/candidate.patch` (never upload prior `$HOME`, agent config, or secrets).
+4. Apply the patch and run bounded tests, writing the full report to `/work/outputs/verify-report.txt`.
+5. Download the report, confirm SHA-256, delete the sandbox, and report **process exit code**, **artifact delivery**, and **test verdict** separately.
