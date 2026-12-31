@@ -15,18 +15,18 @@ type SkillMeta struct {
 // Catalog lists all embedded skills in installation order.
 var Catalog = []SkillMeta{
 	{
+		Name:        "apsbx-remote-agent",
+		Summary:     "Run a coding Agent (Codex / OMP / Pi) inside AP Sandbox: gateway-only / internet-gateway / internet modes, diff baselines, long runs, multi-round resume, and verified delivery.",
+		Recommended: true,
+	},
+	{
 		Name:        "apsbx",
-		Summary:     "Core daily workflow: run isolated Linux builds, tests, tool installs, and offline verification via local Agent + apsbx.",
+		Summary:     "Run direct builds, tool installs, tests, and offline verification inside AP Sandbox without an in-sandbox Agent.",
 		Recommended: true,
 	},
 	{
 		Name:        "apsbx-setup",
 		Summary:     "Zero-friction onboarding: configure URL/token/profile/CA, diagnose capabilities, run 10s smoke test, and draft admin requests.",
-		Recommended: true,
-	},
-	{
-		Name:        "apsbx-remote-agent",
-		Summary:     "Nested Agents inside AP Sandbox (Codex / OMP / Pi): gateway permissions, tool vs agent exec split, output verification, and none re-test.",
 		Recommended: true,
 	},
 	{

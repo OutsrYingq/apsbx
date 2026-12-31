@@ -4,12 +4,25 @@
 
 ---
 
-## 场景 1：干净 Linux 装指定 Go 版本跑测并原场复测（最常用）
+## 场景 1：通用 `node24-dev` 上开 `internet-gateway` 跑容器内 Agent（OMP / Codex）并带回补丁
+
+**你对本地 Agent 说的话**：
+> “在 AP Sandbox 里用 `node24-dev` 开 `internet-gateway`，装好 `uv`、`go`、`bun 1.5.0` 和 `omp 19.8.9`，导入我的 `./omp-config/`（`config.yml` 和 `models.yml`），让沙箱里的 OMP 按 `./prompt.txt` 修复问题并输出完整补丁，把结果带回到 `./sandbox-outputs/`。”
+
+**核心链路与关键细节（全部来自真实集群实测）**：
+- **网络选型**：容器内跑 Agent **绝不选 `none`**；无预装 Agent 镜像且走 AP 网关用 `--network internet-gateway`；若已有预装 Agent 镜像且无需外网则用 `--network gateway-only`；不走 AP 网关直连公网模型才用 `--network internet`（不传 `--inject-gateway`）。
+- **先建基线 commit 再跑 Agent**：`apsbx upload` 默认排除了宿主机 `.git/`，所以在 setup 阶段先在 `/work/workspace` 内做一次临时 `git init && git add -A && git commit -m baseline`，Agent 结束后再用 `git add -N . && git diff > /work/outputs/changes-001.patch`，就能把修改与新增文件完整带回。
+- **版本与协议要点**：`@oh-my-pi/pi-coding-agent@19.8.9` 需要 **Bun `>= 1.4.4`**（实测 `bun 1.5.0` 通过）；AP `baseline-v2.72` 沙箱网关授权 `api: openai-responses`（`openai-completions` 返 `403 protocol_not_allowed`）。
+- 完整脚本见 [skills/apsbx-remote-agent/references/omp.md](../skills/apsbx-remote-agent/references/omp.md) 与 [codex.md](../skills/apsbx-remote-agent/references/codex.md)。
+
+---
+
+## 场景 2：干净 Linux 开 `internet` 现装指定 Go 版本跑测并原场复测
 
 **你对本地 Agent 说的话**：
 > “用 AP Sandbox 把当前 Go 项目放到干净的 Linux 临时环境，按 `go.mod` 装 Go 1.24.2 跑测试；如果失败就分析原因，传补丁在同一个沙箱里复测，把最终报告和补丁带回到 `./sandbox-outputs/`，不要改我现在的工作树。”
 
-**实际执行链路（本地 Agent 驱动，不碰模型网关）**：
+**实际执行链路（不启容器内 Agent，不碰模型网关）**：
 
 ```powershell
 # 1. 查能力与模板
@@ -57,7 +70,7 @@ apsbx delete --sandbox $sbx --wait
 
 ---
 
-## 场景 2：严格离线（`none`）复验 PR 或第三方补丁
+## 场景 3：严格无网（`none`）独立复验补丁（不含容器内 Agent）
 
 **你对本地 Agent 说的话**：
 > “用 AP Sandbox 的离线模式（`none`）把当前仓库和 `./pr.patch` 放进去跑 `go test -mod=vendor ./...`，绝对不要联网，把测试报告带回来。”
@@ -77,21 +90,7 @@ apsbx download --sandbox $sbx --remote outputs/verify.txt --out ./sandbox-output
 apsbx delete --sandbox $sbx --wait
 ```
 
-**关键提醒**：`none` 下 DNS 与所有出站全断。若项目没有 `vendor/`，需提前准备好离线依赖包上传到 `/work/inputs/`（Python wheelhouse / Go modcache / npm offline cache），绝不要静默升级为 `internet`。
-
----
-
-## 场景 3：通用 `node24-dev` 上现装 `uv` + `go` + `bun` + `omp` 跑嵌套 Agent（已实测）
-
-**你对本地 Agent 说的话**：
-> “在 AP Sandbox 里用 `node24-dev` 开 `internet-gateway`，装好 `uv`、`go`、`bun 1.5.0` 和 `omp 19.8.9`，导入我的 `./omp-config/`（`config.yml` 和 `models.yml`），让沙箱里的 OMP 按 `./prompt.txt` 修复问题并输出补丁，把结果带回来。”
-
-**核心注意事项（全部来自真实集群实测）**：
-- 必须用 `--network internet-gateway`（`internet` 会拒绝 `--inject-gateway`，`none` 无法连网关）；
-- `@oh-my-pi/pi-coding-agent@19.8.9` 要求 **Bun `>= 1.4.4`**（实测 `bun 1.5.0` 通过，`1.2.x` 直接报错）；
-- `models.yml` 经 AP 网关在 `baseline-v2.72` 上需配置 `api: openai-responses`、`baseUrl: __AP_GATEWAY_URL__/v1`、`apiKey: AP_GATEWAY_TOKEN`（`openai-completions` 会返回 `403 protocol_not_allowed`）；
-- 安装阶段**不加** `--inject-gateway`，执行 OMP 阶段再加 `--inject-gateway`，并用 `--stdin-file ./script.sh -- sh -s` 避免 PowerShell/bash 引号转义问题；
-- 完整脚本见内嵌 Skill 参考 [skills/apsbx-remote-agent/references/omp.md](../skills/apsbx-remote-agent/references/omp.md)（Codex CLI 见 [codex.md](../skills/apsbx-remote-agent/references/codex.md)）。
+**关键提醒**：`none` 下 DNS、公网与 AP 模型网关全部阻断，**无法运行容器内 Agent**；若项目没有 `vendor/`，需提前上传离线依赖缓存到 `/work/inputs/`。
 
 ---
 

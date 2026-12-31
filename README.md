@@ -10,14 +10,18 @@
 
 ## AP Sandbox 能帮你干什么？
 
-1. **在干净的临时 Linux 环境装任意版本工具跑测，不污染本机**
-   把当前仓库丢进一次性 `linux/amd64` 沙箱，按项目需要现装 Go、Python (`uv`)、Node、Bun 等版本跑构建和测试；失败就在 5 分钟闲置窗内就地传补丁复测，只把验证过的报告和补丁带回本机独立目录，不动本地 Git 工作树。
-2. **严格离线（`none`）复验代码与第三方 PR**
-   完全断网（阻断 DNS、公网与内网）执行测试或审计脚本，代码绝不会外泄，测试也没法偷偷联网下载依赖。
-3. **在沙箱里嵌套运行 Codex / OMP / Pi 自主改代码，并独立复验**
-   经由 AP 受控模型网关（`gateway-only` 或 `internet-gateway`）注入临时网关凭据，不把上游模型 Key 放进沙箱；带回补丁后还可以另开无网沙箱独立重验。
-4. **可追踪、可恢复的工程自动化与批处理**
+AP Sandbox 的核心定位是 **Agent Sandbox**：在受控隔离的临时 Linux 集群环境里，赋予容器内 Agent（Codex、OMP、Pi 等）与工具链高自由度，同时把代码范围、模型网关凭据和产物交付关在明确边界里。
+
+1. **在沙箱内运行 Codex / OMP / Pi 自主改代码、装依赖、跑测试并带回补丁**
+   - 预构建了 Agent 镜像且测试无需外网 → 用 **`gateway-only`**（模型走 AP 网关，不外泄代码、不放上游明文 Key）；
+   - 需要现装工具/Agent/依赖并走 AP 模型网关 → 用 **`internet-gateway`**；
+   - 需要联网且直连外部模型/工具 → 用 **`internet`**（不走 AP 网关）。
+2. **在干净的临时 Linux 环境现装任意版本工具跑构建与复测，不污染本机**
+   用 `internet` 模式按需现装 Go、Python (`uv`)、Node、Bun 等版本跑测试；失败就在 5 分钟闲置窗内就地传补丁复测，只把验证过的报告和补丁带回本机独立目录，不动本地 Git 工作树。
+3. **可追踪、可恢复的工程自动化与批处理**
    确定性 JSON 输出 + 语义退出码 + `--label` 标签检索 + 写前本地原子落盘幂等键；断连或遇到 `504` 时精准按原键只读查回，绝不重复执行有副作用的命令。
+4. **严格无网（`none`）复验与集群算力隔离（按需）**
+   需要完全断网独立复验第三方补丁，或大内存/高并发集群离线跑测时可选 `none`（注意：`none` 下无法访问任何模型，**绝不能用于容器内 Agent**）。
 
 ### 一眼看清：什么时候该用 AP Sandbox？
 
@@ -68,9 +72,9 @@ go install github.com/OutsrYingq/apsbx/cmd/apsbx@latest
 
 | Skill | 职责 | 触发条件 |
 | --- | --- | --- |
-| `apsbx` | 核心日常工作流（本地 Agent 驱动远端工具与离线复验） | 明确提到 AP Sandbox / `apsbx` 或要求远端临时隔离 Linux 环境 |
+| `apsbx-remote-agent` | 在 AP Sandbox **内部**运行 Codex / OMP / Pi（`gateway-only` / `internet-gateway` / `internet`、基线 diff、长任务等待、多轮续聊与校验带回） | 明确要求在 AP Sandbox 内部跑 Agent |
+| `apsbx` | 在 AP Sandbox 内直接执行命令、装工具、跑测试与无网复验（不启容器内 Agent） | 明确提到 AP Sandbox / `apsbx` 或要求远端临时隔离 Linux 环境跑命令 |
 | `apsbx-setup` | 2 分钟接入配置、权限翻译、10 秒烟测与排障 | 明确要求配置/诊断 `apsbx` 或解决 401/403/422/TLS 报错 |
-| `apsbx-remote-agent` | 在沙箱内嵌套运行 Codex / OMP / Pi（含网关授权与无网复验） | 明确要求在 AP Sandbox **内部**跑 Agent |
 | `apsbx-recover` | 断连抢救、退出码 `10`、`writeFenced`、慢传中断与滞留清理 | `apsbx` 操作异常、中断或需要抢救产物 |
 
 ```powershell

@@ -3,9 +3,11 @@ name: apsbx
 description: Execute commands, builds, tool installs, and isolated verification inside ephemeral AP Sandbox Linux pods via the `apsbx` CLI. Use ONLY when the user explicitly names AP Sandbox / `apsbx`, or explicitly asks to run work in a remote/disposable isolated Linux sandbox without touching the local host. Do NOT use for ordinary local tests, local builds, local Docker, permanent AP resident workers, or nested Agents inside a sandbox (use `apsbx-remote-agent` for nested Agents, `apsbx-setup` for onboarding/auth errors, `apsbx-recover` for disconnects/exit 10).
 ---
 
-# AP Sandbox Core Workflow (`apsbx`)
+# AP Sandbox Direct Execution Workflow (`apsbx`)
 
-Use `apsbx` to drive an ephemeral `linux/amd64` AP Sandbox pod from the local host Agent. The local Agent makes decisions; the sandbox is a deterministic command runner (no nested Agent and no model gateway tokens).
+Use `apsbx` when the user wants to run direct commands, builds, tool installations, or isolated tests inside an ephemeral `linux/amd64` AP Sandbox pod (without running a coding Agent inside the pod).
+
+If the user wants to run a coding Agent (Codex, OMP, Pi, etc.) *inside* the sandbox, use `apsbx-remote-agent` instead. This skill defines the deterministic execution workflow; **the user decides** which workflow and network mode to use.
 
 Every `apsbx` command prints **exactly one JSON object to `stdout`** and progress to `stderr`. Always read the JSON fields—never guess from exit code alone.
 
@@ -47,10 +49,12 @@ Read from `doctor` JSON:
 Read from `templates` JSON:
 - `items[].name` and `items[].defaultEnv` (note what `PATH`/`XDG_*` the template already sets).
 
-### Step 2 — Choose network with least privilege & ask before risky actions
-- **Needs downloads (toolchains/deps) and user did not ask for offline**: check `"internet"` is in `allowedNetworks`, then pass `--network internet`. Keep `--inject-gateway` OFF.
-- **User asked for offline / air-gapped verification**: pass `--network none`. **Never** silently upgrade `none` to `internet` or `gateway-only`.
-- Network is immutable after creation. If you need online dependency assembly followed by strict offline verification, create a second `--network none` sandbox and upload only verified artifacts/vendor caches.
+### Step 2 — Choose network mode explicitly & ask before risky actions
+Match the user's stated requirement against `capabilities.allowedNetworks`:
+- **`internet`**: sandbox can download toolchains, packages, and test dependencies from public internet; AP model gateway is off (`--inject-gateway` stays off).
+- **`none`**: fully air-gapped (DNS, public internet, and model gateway all blocked). Use only when the user asks for offline execution with preinstalled tools/offline caches. (`none` can never run an in-sandbox Agent.)
+- If the user asks to run an Agent inside the sandbox, switch to `apsbx-remote-agent` (`gateway-only`, `internet-gateway`, or `internet`).
+- Network is immutable after creation. Never silently upgrade `none` to `internet`, or change the user's requested network mode without confirmation.
 - **Ask the user first** before: uploading private/sensitive repos to a networked sandbox, expanding network permissions, or overwriting existing local host files.
 
 ### Step 3 — Create one sandbox and reuse it across test + re-test

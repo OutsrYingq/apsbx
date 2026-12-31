@@ -56,10 +56,10 @@ apsbx templates
 Translate the JSON output into a crisp human summary so the user immediately knows what they can do:
 - **Identity**: `capabilities.callerId`
 - **Allowed network modes**: explain in plain words what `capabilities.allowedNetworks` permits:
-  - `none` → offline builds/tests only (no internet, no model gateway)
-  - `internet` → can download toolchains/deps from public internet, no model gateway
-  - `gateway-only` → can call AP model gateway without public internet (requires preinstalled tools in template)
-  - `internet-gateway` → can both download tools/Agents and call AP model gateway
+  - `gateway-only` → air-gapped in-sandbox Agent using AP model gateway (requires preinstalled Agent & tools in template; no public internet)
+  - `internet-gateway` → in-sandbox Agent with both public internet (install tools/Agents/deps on the fly) and AP model gateway (no upstream model keys in pod)
+  - `internet` → public internet access for installing tools/deps or direct external endpoints (AP model gateway disabled; `--inject-gateway` rejected)
+  - `none` → completely air-gapped non-Agent execution only (cannot run an in-sandbox Agent because all network & gateway traffic is blocked)
 - **Budgets**: `quotas.callerMaxActive` concurrent sandboxes, `limits.ttlSeconds.max`, `limits.execTimeoutSeconds.max`, `limits.idleTimeoutSeconds.default` (idle window), `resourceProfiles[0]` CPU/RAM/`workVolumeMiB`.
 - **Available templates**: list each `name`, `defaultWorkdir`, `defaultNetwork`, and notable `defaultEnv` entries (e.g. `PATH`).
 
