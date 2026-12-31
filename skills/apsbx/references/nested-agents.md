@@ -33,4 +33,12 @@ apsbx exec --sandbox "$ID" --cwd /work/workspace \
 ```
 
 4. Verify exit code, check for `turn.failed` events, download `/work/outputs/round-<id>.md` (never rely on truncated log tails or assume killed/failed runs wrote complete output), and report process success, artifact delivery, and test verification separately.
-5. Do **not** assume OMP or Pi flags/capabilities match Codex without independent verification on the target version. Do not disable inner agent isolation by default.
+
+## Verified OMP CLI Pattern (`@oh-my-pi/pi-coding-agent@19.8.9`)
+
+- Requires **Bun >= 1.4.4** (verified with `bun 1.5.0` in `/work/bin/bun`; Bun 1.2.x is rejected).
+- Install package into `/work/tools/omp` (`npm_config_cache=/work/cache/npm npm install --prefix /work/tools/omp --omit=dev @oh-my-pi/pi-coding-agent@19.8.9`) and symlink `cli.ts` to `/work/bin/omp` so `$HOME` (256 MiB) stays small.
+- Upload non-secret `config.yml` and `models.yml` template to `/work/inputs/omp-config`, copy `config.yml` to `$HOME/.omp/agent/config.yml`, and render `models.yml` into `$HOME/.omp/agent/models.yml` at exec time using `${AP_GATEWAY_URL%/}/v1` and `apiKey: AP_GATEWAY_TOKEN`.
+- **Protocol constraint**: AP Sandbox gateway authorization (`baseline-v2.72`) permits `api: openai-responses` (`/v1/responses`) and rejects `api: openai-completions` (`/v1/chat/completions`) with `403 protocol_not_allowed`. Configure `models.yml` providers with `api: openai-responses` and a model authorized in Caller `gateway.models`.
+- Under non-root read-only rootfs, OMP `19.8.9` writes its SQLite databases (`agent.db`, `models.db`) and logs cleanly inside writable `$HOME/.omp/agent/` (~4–5 MiB).
+- Do **not** assume other OMP/Pi versions or flags work identically without a quick smoke test. Do not disable inner agent isolation by default.
