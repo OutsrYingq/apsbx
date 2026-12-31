@@ -371,3 +371,130 @@ func TestProfileCLIAndPrecedenceAndSkillTargets(t *testing.T) {
 		t.Error("expected error on unknown --target")
 	}
 }
+
+func TestConcurrentCreateSingleJournalRecordCallerIsolationAndSandboxFilter(t *testing.T) {
+	var mu sync.Mutex
+	seq := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes" {
+			seq++
+			id := fmt.Sprintf("66666666-6666-4666-8666-%012d", seq)
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(apclient.SandboxView{
+				ID:        id,
+				CreateKey: r.Header.Get("Idempotency-Key"),
+				State:     "ready",
+				Network:   "none",
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	stateDir := t.TempDir()
+	const tokA = "sbx_secret_caller_alpha_token_111"
+	const tokB = "sbx_secret_caller_beta_token_222"
+
+	var wg sync.WaitGroup
+	sbxIDsA := make([]string, 3)
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			env := map[string]string{
+				"AP_BASE_URL":          srv.URL,
+				"AP_SANDBOX_TOKEN":     tokA,
+				"AP_SANDBOX_STATE_DIR": stateDir,
+			}
+			code, out, _ := runCLI(t, env, "create", "--template", "linux-dev", "--network", "none")
+			if code != ExitOK || out["ok"] != true {
+				t.Errorf("caller A create %d failed: code=%d out=%v", idx, code, out)
+				return
+			}
+			sbxIDsA[idx] = out["sandbox"].(map[string]any)["id"].(string)
+		}(i)
+	}
+	wg.Wait()
+
+	// Caller B creates 1 sandbox against the same AP_BASE_URL & shared stateDir.
+	envB := map[string]string{
+		"AP_BASE_URL":          srv.URL,
+		"AP_SANDBOX_TOKEN":     tokB,
+		"AP_SANDBOX_STATE_DIR": stateDir,
+	}
+	code, out, _ := runCLI(t, envB, "create", "--template", "linux-dev", "--network", "none")
+	if code != ExitOK || out["ok"] != true {
+		t.Fatalf("caller B create failed: code=%d out=%v", code, out)
+	}
+
+	// 1. Caller A sees ONLY its 3 create records (no ghost pending_send, no Caller B leak).
+	envA := map[string]string{
+		"AP_BASE_URL":          srv.URL,
+		"AP_SANDBOX_TOKEN":     tokA,
+		"AP_SANDBOX_STATE_DIR": stateDir,
+	}
+	code, out, _ = runCLI(t, envA, "recover", "--list")
+	if code != ExitOK || out["count"].(float64) != 3 {
+		t.Fatalf("expected exactly 3 create records for caller A (no pending_send ghosts, no caller B bleed), got code=%d out=%v", code, out)
+	}
+	for _, raw := range out["records"].([]any) {
+		rec := raw.(map[string]any)
+		if rec["sandboxId"] == "" || rec["sandboxId"] == nil || rec["lastStatus"] == "pending_send" {
+			t.Fatalf("unexpected ghost or empty sandboxId record: %v", rec)
+		}
+	}
+
+	// 2. Caller B sees ONLY its 1 create record.
+	code, out, _ = runCLI(t, envB, "recover", "--list")
+	if code != ExitOK || out["count"].(float64) != 1 {
+		t.Fatalf("expected exactly 1 record for caller B, got code=%d out=%v", code, out)
+	}
+
+	// 3. recover --list --sandbox <id> filters cleanly to that single sandbox.
+	targetSbx := sbxIDsA[0]
+	code, out, _ = runCLI(t, envA, "recover", "--list", "--sandbox", targetSbx)
+	if code != ExitOK || out["count"].(float64) != 1 || out["sandboxId"] != targetSbx {
+		t.Fatalf("expected 1 filtered record for sandbox %s, got code=%d out=%v", targetSbx, code, out)
+	}
+
+	// 4. recover --list resolves baseUrl and tokenEnv from active profile when AP_BASE_URL is unset.
+	cfgPath := filepath.Join(t.TempDir(), "profiles.json")
+	code, _, _ = runCLI(t, map[string]string{"AP_SANDBOX_CONFIG": cfgPath},
+		"profile", "set", "--name", "p-a", "--base-url", srv.URL, "--token-env", "TOK_A_ENV", "--default")
+	if code != ExitOK {
+		t.Fatalf("profile set failed: code=%d", code)
+	}
+	code, out, _ = runCLI(t, map[string]string{
+		"AP_SANDBOX_CONFIG":    cfgPath,
+		"AP_SANDBOX_STATE_DIR": stateDir,
+		"TOK_A_ENV":            tokA,
+	}, "recover", "--list")
+	if code != ExitOK || out["count"].(float64) != 3 {
+		t.Fatalf("expected recover --list via profile to find 3 caller A records, got code=%d out=%v", code, out)
+	}
+
+	// 5. Never persist raw caller tokens anywhere in journal filenames or JSON bodies.
+	err := filepath.WalkDir(stateDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if strings.Contains(p, tokA) || strings.Contains(p, tokB) {
+			t.Errorf("journal path leaked raw token: %s", p)
+		}
+		if !d.IsDir() {
+			raw, _ := os.ReadFile(p)
+			body := string(raw)
+			if strings.Contains(body, tokA) || strings.Contains(body, tokB) {
+				t.Errorf("journal file %s leaked raw token", p)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}

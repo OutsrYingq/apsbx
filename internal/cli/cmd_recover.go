@@ -17,7 +17,7 @@ func (a *App) cmdRecover(ctx context.Context, cf CommonFlags, args []string) int
 	)
 	fs := a.newSubFlagSet("recover", &cf)
 	fs.BoolVar(&listLocal, "list", false, "List local recovery journal entries for current AP_BASE_URL scope")
-	fs.StringVar(&sandboxID, "sandbox", "", "Sandbox ID (required with --upload-key or --exec-key)")
+	fs.StringVar(&sandboxID, "sandbox", "", "Sandbox ID (required with --upload-key/--exec-key; optional filter with --list)")
 	fs.StringVar(&createKey, "create-key", "", "Read-only lookup by create Idempotency-Key")
 	fs.StringVar(&uploadKey, "upload-key", "", "Read-only lookup by upload Idempotency-Key")
 	fs.StringVar(&execKey, "exec-key", "", "Read-only lookup by exec Idempotency-Key (opKey)")
@@ -44,6 +44,10 @@ func (a *App) cmdRecover(ctx context.Context, cf CommonFlags, args []string) int
 	}
 
 	if listLocal {
+		prof, profErr := a.resolveActiveProfile(cf)
+		if profErr != nil {
+			return a.emitUsageError("recover", profErr.Error())
+		}
 		stateDir := strings.TrimSpace(cf.StateDir)
 		if stateDir == "" {
 			stateDir = strings.TrimSpace(a.Getenv("AP_SANDBOX_STATE_DIR"))
@@ -56,21 +60,45 @@ func (a *App) cmdRecover(ctx context.Context, cf CommonFlags, args []string) int
 		if baseURL == "" {
 			baseURL = strings.TrimSpace(a.Getenv("AP_BASE_URL"))
 		}
-		records, err := store.List(baseURL, "")
+		if baseURL == "" && prof != nil {
+			baseURL = strings.TrimSpace(prof.BaseURL)
+		}
+		callerScope := ""
+		if tok, tokErr := a.resolveToken(cf, prof); tokErr == nil {
+			callerScope = journal.CallerScopeFromToken(tok)
+		}
+		records, err := store.List(baseURL, callerScope)
 		if err != nil {
 			return a.emitError("recover", err, errorHint{})
+		}
+		sandboxID = strings.TrimSpace(sandboxID)
+		if sandboxID != "" {
+			filtered := make([]journal.Record, 0, len(records))
+			for _, rec := range records {
+				if rec.SandboxID == sandboxID {
+					filtered = append(filtered, rec)
+				}
+			}
+			records = filtered
 		}
 		if records == nil {
 			records = []journal.Record{}
 		}
-		return a.emitSuccess(map[string]any{
+		out := map[string]any{
 			"ok":         true,
 			"op":         "recover",
 			"journalDir": store.RootDir(),
 			"baseUrl":    strings.TrimRight(baseURL, "/"),
 			"records":    records,
 			"count":      len(records),
-		})
+		}
+		if callerScope != "" {
+			out["callerScope"] = callerScope
+		}
+		if sandboxID != "" {
+			out["sandboxId"] = sandboxID
+		}
+		return a.emitSuccess(out)
 	}
 
 	client, store, err := a.resolveClientAndJournal(cf)

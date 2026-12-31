@@ -25,6 +25,7 @@ type Record struct {
 	Version       int    `json:"version"`
 	BaseURL       string `json:"baseUrl"`
 	CallerID      string `json:"callerId,omitempty"`
+	CallerScope   string `json:"callerScope,omitempty"`
 	OpType        string `json:"opType"` // create | upload | exec
 	Key           string `json:"key"`
 	SandboxID     string `json:"sandboxId,omitempty"`
@@ -38,9 +39,10 @@ type Record struct {
 	LastErrorCode string `json:"lastErrorCode,omitempty"`
 }
 
-// Store persists per-operation recovery files atomically and isolated per (baseURL, callerID).
+// Store persists per-operation recovery files atomically and isolated per (baseURL, callerScope).
 type Store struct {
-	rootDir string
+	rootDir     string
+	callerScope string
 }
 
 // Open opens (or prepares) the local recovery journal root directory.
@@ -61,6 +63,28 @@ func Open(overrideDir string) (*Store, error) {
 
 func (s *Store) RootDir() string {
 	return s.rootDir
+}
+
+// WithCallerScope returns a shallow copy of Store tagged with a non-sensitive caller scope.
+func (s *Store) WithCallerScope(scope string) *Store {
+	if s == nil {
+		return nil
+	}
+	return &Store{
+		rootDir:     s.rootDir,
+		callerScope: strings.TrimSpace(scope),
+	}
+}
+
+// CallerScopeFromToken derives an irreversible, domain-separated local scope tag from a caller token.
+// It never embeds or reveals the token itself.
+func CallerScopeFromToken(token string) string {
+	trimmed := strings.TrimSpace(token)
+	if trimmed == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("apsbx-caller-scope-v1\n" + trimmed))
+	return "tok_" + hex.EncodeToString(sum[:8])
 }
 
 // GenerateKey returns a unique Idempotency-Key matching ^[A-Za-z0-9._:-]{1,128}$.
@@ -95,14 +119,34 @@ func ValidateKey(key string) error {
 	return nil
 }
 
-func scopeID(baseURL, callerID string) string {
-	norm := strings.TrimRight(strings.TrimSpace(baseURL), "/") + "\n" + strings.TrimSpace(callerID)
+func effectiveScope(rec Record) string {
+	if sc := strings.TrimSpace(rec.CallerScope); sc != "" {
+		return sc
+	}
+	return strings.TrimSpace(rec.CallerID)
+}
+
+func scopeID(baseURL, callerScope string) string {
+	norm := strings.TrimRight(strings.TrimSpace(baseURL), "/") + "\n" + strings.TrimSpace(callerScope)
 	sum := sha256.Sum256([]byte(norm))
 	return hex.EncodeToString(sum[:8])
 }
 
+func dedupKey(rec Record) string {
+	if rec.OpType == "create" {
+		return rec.OpType + "\n\n" + rec.Key
+	}
+	return rec.OpType + "\n" + rec.SandboxID + "\n" + rec.Key
+}
+
 func fileKey(opType, sandboxID, key string) string {
-	sum := sha256.Sum256([]byte(opType + "\n" + sandboxID + "\n" + key))
+	raw := opType + "\n" + sandboxID + "\n" + key
+	if opType == "create" {
+		// Create keys are unique within (baseURL, callerScope) and start with an empty sandboxID
+		// before POST; ignore sandboxID so post-create updates overwrite the pending_send record in place.
+		raw = opType + "\n\n" + key
+	}
+	sum := sha256.Sum256([]byte(raw))
 	return fmt.Sprintf("%s-%s.json", opType, hex.EncodeToString(sum[:12]))
 }
 
@@ -117,12 +161,15 @@ func (s *Store) Put(rec Record) error {
 	now := time.Now().UTC().Format(time.RFC3339)
 	rec.Version = CurrentVersion
 	rec.BaseURL = strings.TrimRight(strings.TrimSpace(rec.BaseURL), "/")
+	if strings.TrimSpace(rec.CallerScope) == "" && strings.TrimSpace(rec.CallerID) == "" && s.callerScope != "" {
+		rec.CallerScope = s.callerScope
+	}
 	if rec.CreatedAt == "" {
 		rec.CreatedAt = now
 	}
 	rec.UpdatedAt = now
 
-	scopeDir := filepath.Join(s.rootDir, scopeID(rec.BaseURL, rec.CallerID))
+	scopeDir := filepath.Join(s.rootDir, scopeID(rec.BaseURL, effectiveScope(rec)))
 	if err := os.MkdirAll(scopeDir, 0o700); err != nil {
 		return fmt.Errorf("create journal dir: %w", err)
 	}
@@ -167,20 +214,33 @@ func (s *Store) Put(rec Record) error {
 	return nil
 }
 
-// List returns recovery records matching baseURL (and callerID if non-empty), sorted newest first.
-func (s *Store) List(baseURL, callerID string) ([]Record, error) {
+// List returns recovery records matching baseURL (and callerScope when non-empty), sorted newest first.
+// When callerScope is empty, all local scope directories matching baseURL are scanned for offline inspection.
+func (s *Store) List(baseURL, callerScope string) ([]Record, error) {
 	normBase := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	dirs := []string{}
-	if normBase != "" {
-		// Include both caller-scoped dir (when callerID known) and baseURL-only dir.
-		dirs = append(dirs, filepath.Join(s.rootDir, scopeID(normBase, callerID)))
-		if callerID != "" {
-			dirs = append(dirs, filepath.Join(s.rootDir, scopeID(normBase, "")))
+	if normBase == "" {
+		return nil, nil
+	}
+	scope := strings.TrimSpace(callerScope)
+	var dirs []string
+	if scope != "" {
+		dirs = []string{filepath.Join(s.rootDir, scopeID(normBase, scope))}
+	} else {
+		rootEntries, err := os.ReadDir(s.rootDir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("read journal root dir: %w", err)
+		}
+		for _, e := range rootEntries {
+			if e.IsDir() {
+				dirs = append(dirs, filepath.Join(s.rootDir, e.Name()))
+			}
 		}
 	}
 
-	seen := map[string]struct{}{}
-	var out []Record
+	byKey := map[string]Record{}
 	for _, dir := range dirs {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
@@ -201,21 +261,24 @@ func (s *Store) List(baseURL, callerID string) ([]Record, error) {
 			if err := json.Unmarshal(raw, &rec); err != nil {
 				continue
 			}
-			if normBase != "" && rec.BaseURL != normBase {
+			if rec.BaseURL != normBase {
 				continue
 			}
-			if callerID != "" && rec.CallerID != "" && rec.CallerID != callerID {
+			if scope != "" && effectiveScope(rec) != scope {
 				continue
 			}
-			dedup := rec.OpType + "\n" + rec.SandboxID + "\n" + rec.Key
-			if _, ok := seen[dedup]; ok {
+			dk := dedupKey(rec)
+			if prev, exists := byKey[dk]; exists && !preferRecord(rec, prev) {
 				continue
 			}
-			seen[dedup] = struct{}{}
-			out = append(out, rec)
+			byKey[dk] = rec
 		}
 	}
 
+	out := make([]Record, 0, len(byKey))
+	for _, rec := range byKey {
+		out = append(out, rec)
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].UpdatedAt != out[j].UpdatedAt {
 			return out[i].UpdatedAt > out[j].UpdatedAt
@@ -223,6 +286,19 @@ func (s *Store) List(baseURL, callerID string) ([]Record, error) {
 		return out[i].Key > out[j].Key
 	})
 	return out, nil
+}
+
+func preferRecord(candidate, existing Record) bool {
+	if candidate.UpdatedAt != existing.UpdatedAt {
+		return candidate.UpdatedAt > existing.UpdatedAt
+	}
+	if (candidate.SandboxID != "") != (existing.SandboxID != "") {
+		return candidate.SandboxID != ""
+	}
+	if existing.LastStatus == "pending_send" && candidate.LastStatus != "pending_send" {
+		return true
+	}
+	return false
 }
 
 func (s *Store) pruneScope(scopeDir string, cutoff time.Time) {

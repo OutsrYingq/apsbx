@@ -105,7 +105,7 @@ apsbx templates
 ## 文档导航
 
 - **[docs/capabilities.md](docs/capabilities.md)** — 给普通用户的 AP Sandbox 能力、四档网络、容器约束与安全边界白话指南
-- **[docs/scenarios.md](docs/scenarios.md)** — 5 个真实端到端实战剧本（干净 Linux 跑测、严格离线复验、沙箱内现装 OMP+Bun+Go+uv、断连抢救、批处理集成）
+- **[docs/scenarios.md](docs/scenarios.md)** — 6 个真实端到端实战剧本（沙箱内现装任意 Agent、干净 Linux 跑测、严格离线复验、断连抢救、批处理集成、多任务并发与多 Agent 协作）
 - **[docs/troubleshooting.md](docs/troubleshooting.md)** — 常见报错速查表 + 可直接发给平台管理员的开通申请模板
 - **[images/README.md](images/README.md)** — M3 三层极简预制基础镜像（`base` / 单 Agent `omp` & `codex` / `omp-dev` & `codex-dev`）构建、只读冒烟与 AP 模板登记指南
 - **[docs/design-m0.md](docs/design-m0.md)** — 完整命令表、退出码规范、JSON 信封、本地恢复日志与 OpenAPI 契约参考

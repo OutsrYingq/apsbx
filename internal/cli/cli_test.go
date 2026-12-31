@@ -689,6 +689,7 @@ func TestSkillInstallAndStatus(t *testing.T) {
 	}
 	for _, ref := range []string{
 		"references/decision-guide.md",
+		"references/parallel-and-multi-agent.md",
 		"references/images.md",
 		"references/workflow-remote-agent.md",
 		"references/workflow-direct-exec.md",

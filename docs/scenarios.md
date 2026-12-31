@@ -1,6 +1,6 @@
 # 实战场景剧本（Scenarios）
 
-下面 5 个剧本覆盖 AP Sandbox 最常见的真实用法。每个剧本都标明了**自然语言入口**、**底层确定性命令**以及**容易踩的坑**。
+下面 6 个剧本覆盖 AP Sandbox 最常见的真实用法。每个剧本都标明了**自然语言入口**、**底层确定性命令**以及**容易踩的坑**。
 
 ---
 
@@ -135,3 +135,15 @@ apsbx list --state ready --label batch=nightly-01 --label repo=demo
 # 导出完整日志到文件（逐片校验 SHA-256）
 apsbx logs --sandbox "$ID" --exec "$EXEC_ID" --stream stdout --out ./ci-stdout.log
 ```
+
+---
+
+## 场景 6：多任务并发与多 Agent 协作
+
+AP Sandbox 与 `apsbx` 不需要额外编排引擎或新命令，用现有可组合原语即可按需求选择三种拓扑（由宿主 Agent 根据 `apsbx doctor` 的 `callerMaxActive` 与 `gateway.maxConcurrent` 主动提出方案并与你确认）：
+
+- **单现场多 Agent / 多会话串行（成本最低）**：在同一个 Sandbox 里，不同（或相同）Agent 各自使用 `/work/inputs/` 下独立配置目录与独立会话，按轮次依次执行（如 Exec 1 让 Agent A 改代码、Exec 2 让 Agent B 评审或跑测、Exec 3 再修补）。适合依赖紧密、或 `gateway.maxConcurrent == 1` 的场景。
+- **单现场单 Exec 多会话 / 多 Agent 并发（只读多视角）**：同源码上传一次，在一个前台 `sh` 包装脚本里并发跑多个只读会话（同种 Agent 的多个独立会话，或多个不同 Agent 混用），各自使用独立的 `/work/cache/<role>` 状态目录与独立 prompt 文件、前台等齐所有子进程并分别记录退出码与输出到 `/work/outputs/r1/`；第二轮再按各自显式原生会话 ID 分别续聊。适合只读审查、依赖装配昂贵且 `gateway.maxConcurrent >= N` 的场景（注意：并行写代码会冲突，且运行中无法单独 Kill 某一路）。
+- **多现场异构并发（每个 Sandbox 独立不同 Agent / 模板 / 网络）**：同时创建多个独立 Sandbox（带 `--label task=... --label role=...`、全程显式 `--sandbox`），每个现场可各自指定不同的 Agent、模型、镜像模板或网络模式独立产出候选 patch 或报告，**谁先完成先验签下载到独立本地目录并立刻 `delete --wait`**（避免先跑完的现场触发默认 300 秒闲置回收，同时释放 `callerMaxActive` 槽位），最后把选定 patch 送入独立的 `--network none` 现场做离线复验。
+
+完整决策判据、避坑清单与包装模板见 [skills/apsbx/references/parallel-and-multi-agent.md](../skills/apsbx/references/parallel-and-multi-agent.md)。

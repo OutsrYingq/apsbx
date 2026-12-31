@@ -160,7 +160,7 @@ func (a *App) resolveClientAndJournal(cf CommonFlags) (*apclient.Client, *journa
 	if err != nil {
 		return nil, nil, err
 	}
-	return client, store, nil
+	return client, store.WithCallerScope(journal.CallerScopeFromToken(token)), nil
 }
 
 func (a *App) resolveToken(cf CommonFlags, prof *profile.Profile) (string, error) {

@@ -28,17 +28,17 @@ Before proposing a plan, run zero-side-effect read-only checks (~2 seconds):
    - Detect language/runtime versions (`go.mod`, `package.json`, `pyproject.toml`, `Cargo.toml`, etc.) and whether offline dependencies exist (`vendor/`, wheelhouse, lockfiles).
    - Run `apsbx upload --src . --dry-run` to preview upload size, excluded secrets/caches, and catch any escaping symlinks early.
 2. **Live platform facts**:
-   - Run `apsbx doctor` → read `capabilities.allowedNetworks`, `capabilities.modelCapabilityEnabled`, `quotas`, `limits.ttlSeconds.max`, `limits.execTimeoutSeconds.max`, `limits.idleTimeoutSeconds`.
+   - Run `apsbx doctor` → read `capabilities.allowedNetworks`, `capabilities.modelCapabilityEnabled`, `quotas` (`callerMaxActive`, `callerMaxQueued`), `gateway` limits (`maxConcurrent`, `maxRequests`, `models`), `limits.ttlSeconds.max`, `limits.execTimeoutSeconds.max`, `limits.idleTimeoutSeconds`.
    - Run `apsbx templates` → read every template actually registered on this AP instance (`name`, `defaultWorkdir`, `defaultNetwork`, `defaultEnv`).
    - If `doctor` fails with missing env/auth/TLS errors, switch immediately to [references/setup.md](references/setup.md).
 
 ## 4. Phase 2 — Plain-Language Proposal & Decision Battle
 
-Load [references/decision-guide.md](references/decision-guide.md) (and [references/images.md](references/images.md) if template gaps exist) to shape the best recommendation.
+Load [references/decision-guide.md](references/decision-guide.md) (and [references/parallel-and-multi-agent.md](references/parallel-and-multi-agent.md) when the task benefits from parallel reviews, competing patches, independent verification, or multi-Agent execution across one or multiple sandboxes; [references/images.md](references/images.md) if template gaps exist) to shape the best recommendation.
 
 **When to pause and present options / challenge the request**:
 Pause and align with the user whenever **any** of these holds:
-- Key choices are unspecified (in-sandbox Agent vs direct commands, network/privacy boundary, or which template/toolchain to use);
+- Key choices are unspecified (in-sandbox Agent vs direct commands, single vs multi-session / multi-sandbox / multi-Agent topology, network/privacy boundary, or which template/toolchain to use);
 - The user's request contains a real technical contradiction (e.g. wanting an in-sandbox Agent inside `--network none`, or wanting offline builds without offline dependencies);
 - The platform lacks a requested capability or matching preinstalled template (propose the best workable option under current permissions + an optional admin upgrade note);
 - High-impact actions have not yet been authorized: uploading private/sensitive code to a networked sandbox, spending AP model gateway quota (`--inject-gateway`), disabling an Agent's inner sandbox under PSA `restricted`, overwriting existing host files, or deleting a sandbox not created in this session.
@@ -59,6 +59,8 @@ Once the shape is aligned, load **only the matching end-to-end playbook** and ex
 - **Path B — Running direct commands, builds, tests, or offline verification without an in-sandbox Agent**:
   → Load [references/workflow-direct-exec.md](references/workflow-direct-exec.md)
   - Optional helpers: [references/toolchains.md](references/toolchains.md) (zero-sudo installs), [references/offline-deps.md](references/offline-deps.md) (`none` mode dependencies)
+- **Multi-task / Parallel / Multi-Agent overlay** (applies across Path A, Path B, or mixed pipelines such as remote-Agent patch → `none` offline verification):
+  → Load [references/parallel-and-multi-agent.md](references/parallel-and-multi-agent.md) for single-sandbox multi-session/multi-Agent vs multi-sandbox heterogeneous-Agent execution rules.
 
 ## 6. Universal Hard Invariants (Never Violate in Any Workflow)
 

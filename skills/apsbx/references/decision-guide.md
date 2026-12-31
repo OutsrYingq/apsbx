@@ -2,9 +2,9 @@
 
 Use this guide during **Phase 2** after silent recon (`apsbx doctor`, `apsbx templates`, local repo inspection). Your job is to translate technical choices into clear human trade-offs, push back on impossible or risky combinations, and preserve full user freedom.
 
-## 1. Two Independent Axes (Do Not Conflate Them)
+## 1. Three Independent Axes (Do Not Conflate Them)
 
-Help the user choose cleanly along two independent axes:
+Help the user choose cleanly along three independent axes:
 
 ### Axis A — Execution Shape
 - **In-Sandbox Coding Agent (`workflow-remote-agent.md`)**:
@@ -23,6 +23,12 @@ Help the user choose cleanly along two independent axes:
 | **`gateway-only`** | No | Yes (no upstream key in pod) | **Yes** (needs preinstalled Agent/tools) | Code cannot leave to public internet, while an in-sandbox Agent can still call AP Gateway models. Needs a template that already contains the Agent/toolchain (and offline project deps if tests need them). |
 | **`internet`** | Yes | No (`--inject-gateway` returns `422`) | Yes (direct external model endpoint only) | Free public downloads and direct remote builds/tests; can also run an in-sandbox Agent pointed at an external model endpoint if the user explicitly supplies a scoped temporary key (warn that same-UID processes can read it). |
 | **`none`** | No (DNS & all egress blocked) | No | **NEVER** | Strictly air-gapped non-Agent execution only (e.g. independent verification of patches with `vendor/` / offline caches). |
+
+### Axis C — Task Topology (Single Serial vs Multi-Session vs Multi-Sandbox / Multi-Agent)
+Do not assume every task is one sandbox running one linear turn. When a goal involves multiple review lenses, competing candidate patches, multiple Agents/sessions inside one sandbox, or multiple sandboxes each running a different Agent/model/network, load [parallel-and-multi-agent.md](parallel-and-multi-agent.md) and recommend the cleanest fit against `doctor` quotas (`callerMaxActive`, `gateway.maxConcurrent`):
+- **Single Sandbox, Serial Multi-Round**: default for dependent loops (`implement -> review -> fix`), multiple Agents taking turns on one workspace, or when `gateway.maxConcurrent == 1`.
+- **Single Sandbox, Multi-Session in One Exec (Plan A)**: multiple concurrent **read-only** sessions (same Agent or multiple different Agents) on one snapshot when setup cost is high and `gateway.maxConcurrent >= N` (shared resources, no concurrent code writes).
+- **Multiple Independent Sandboxes (Plan B)**: competing code edits, heterogeneous multi-Agent sandboxes (different Agent/model/template per sandbox), cross-network pipelines (`gateway-only` → `none`), or uneven runtimes (harvest & delete fast sandboxes immediately before 300s idle expiry).
 
 ## 2. Template & Tooling Freedom
 
@@ -43,6 +49,8 @@ Always check `apsbx templates` first—**never assume only a fixed set of images
 | "Use `gateway-only`, and install Go + Codex inside the pod." | `gateway-only` blocks public internet downloads. | Offer: (A) pick a template that already includes Go + Codex, (B) switch to `internet-gateway` to install on the fly, or (C) ask the admin to register a prebuilt template (see [images.md](images.md)). |
 | "Do a big multi-file refactor with default 5-minute timeout." | Default `execTimeoutSeconds` is 300s; long Agent runs will time out. | Recommend setting realistic `--ttl` (e.g. 3600s) and `--timeout` (e.g. 1200–1800s) within `capabilities.limits`. |
 | "Apply the sandbox Agent's changes directly onto my local repo." | Remote outputs are untrusted data (`source: "sandbox"`). | Recommend exporting `changes.patch` and reports to `./sandbox-outputs/` first, optionally re-verifying in a clean sandbox, and applying locally only after review. |
+| "Have multiple Agents edit the repo in parallel inside the same sandbox." | Same UID/workspace concurrent writes collide and corrupt diffs. | Recommend **Plan B** (one independent sandbox per Agent producing separate patches) or **Single-Sandbox Serial** (Agents take turns across separate Execs). |
+| "Run two concurrent LLM sessions in one sandbox when `gateway.maxConcurrent == 1`." | Overlapping model calls will hit `429` on the shared instance grant. | Recommend running them as two serial Execs in the same sandbox (no extra pod cost), or two independent sandboxes (explain cumulative spend). |
 
 ## 4. Proposal Template (Keep It Short and Human)
 
