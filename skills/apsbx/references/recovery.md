@@ -16,8 +16,9 @@ Use this guide whenever an `apsbx` command was interrupted, returned exit code `
 - If you have `nextCommand` from exit code `10`, run it verbatim (`apsbx recover --create-key ...`, `--upload-key ...`, or `--exec-key ...`).
 - If the terminal closed and you lost the ID/key:
   ```bash
-  apsbx recover --list                    # scoped to current AP_BASE_URL + caller token
+  apsbx recover --list                    # scoped to current AP_BASE_URL + caller token (fails closed if token missing)
   apsbx recover --list --sandbox <id>     # narrow to a single sandbox in multi-sandbox runs
+  apsbx recover --list --all-callers      # explicit opt-in for offline inspection or after dual-key rotation
   apsbx list --state ready
   apsbx history --sandbox <id>
   ```

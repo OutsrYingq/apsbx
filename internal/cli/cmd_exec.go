@@ -164,6 +164,7 @@ func (a *App) cmdExec(ctx context.Context, cf CommonFlags, args []string) int {
 			SandboxID:     sandboxID,
 			OpKey:         opKey,
 			MutatingWrite: true,
+			ContextArgs:   cf.contextArgs(),
 		})
 	}
 
@@ -183,7 +184,7 @@ func (a *App) cmdExec(ctx context.Context, cf CommonFlags, args []string) int {
 		a.progressf(cf.Quiet, "waiting for exec %s in sandbox %s...", execView.ExecID, sandboxID)
 		execView, localWaitTimedOut, err = a.pollExecUntilDone(ctx, client, sandboxID, execView.ExecID, waitTimeout)
 		if err != nil {
-			return a.emitError("exec", err, errorHint{SandboxID: sandboxID, OpKey: opKey, ExecID: execView.ExecID})
+			return a.emitError("exec", err, errorHint{SandboxID: sandboxID, OpKey: opKey, ExecID: execView.ExecID, ContextArgs: cf.contextArgs()})
 		}
 		rec.LastStatus = execView.Status
 		_ = store.Put(rec)
@@ -202,7 +203,7 @@ func (a *App) cmdExec(ctx context.Context, cf CommonFlags, args []string) int {
 			ExecID:      execView.ExecID,
 			WriteFenced: true,
 			NextAction:  "inspect_by_key",
-			NextCommand: []string{"apsbx", "recover", "--sandbox", sandboxID, "--exec-key", opKey},
+			NextCommand: prependContextArgs([]string{"apsbx", "recover", "--sandbox", sandboxID, "--exec-key", opKey}, cf.contextArgs()),
 		}
 		_ = writeJSON(a.Stdout, out)
 		return ExitUnknown
@@ -217,7 +218,7 @@ func (a *App) cmdExec(ctx context.Context, cf CommonFlags, args []string) int {
 		"waitTimedOut": localWaitTimedOut,
 	}
 	if localWaitTimedOut {
-		resp["nextCommand"] = []string{"apsbx", "wait", "--sandbox", sandboxID, "--exec", execView.ExecID}
+		resp["nextCommand"] = prependContextArgs([]string{"apsbx", "wait", "--sandbox", sandboxID, "--exec", execView.ExecID}, cf.contextArgs())
 	}
 	if wait && execView.IsTerminal() && execView.ContentAvailable && previewBytes > 0 {
 		resp["logPreview"] = a.fetchLogPreview(ctx, client, sandboxID, execView, previewBytes)
@@ -279,7 +280,7 @@ func (a *App) cmdWait(ctx context.Context, cf CommonFlags, args []string) int {
 		"waitTimedOut": localWaitTimedOut,
 	}
 	if localWaitTimedOut {
-		resp["nextCommand"] = []string{"apsbx", "wait", "--sandbox", sandboxID, "--exec", execID}
+		resp["nextCommand"] = prependContextArgs([]string{"apsbx", "wait", "--sandbox", sandboxID, "--exec", execID}, cf.contextArgs())
 	}
 	if execView.IsTerminal() && execView.ContentAvailable && previewBytes > 0 {
 		resp["logPreview"] = a.fetchLogPreview(ctx, client, sandboxID, execView, previewBytes)
@@ -401,12 +402,12 @@ func (a *App) cmdLogs(ctx context.Context, cf CommonFlags, args []string) int {
 	}
 
 	if outFile != "" {
-		return a.downloadLogsToFile(ctx, client, sandboxID, execID, stream, offset, maxBytes, outFile, overwrite)
+		return a.downloadLogsToFile(ctx, cf, client, sandboxID, execID, stream, offset, maxBytes, outFile, overwrite)
 	}
 
 	sl, err := client.GetExecLogs(ctx, sandboxID, execID, stream, offset, maxBytes)
 	if err != nil {
-		return a.emitError("logs", err, errorHint{SandboxID: sandboxID, ExecID: execID})
+		return a.emitError("logs", err, errorHint{SandboxID: sandboxID, ExecID: execID, ContextArgs: cf.contextArgs()})
 	}
 	res := formatLogDataForJSON(sl)
 	res["ok"] = true
@@ -417,18 +418,19 @@ func (a *App) cmdLogs(ctx context.Context, cf CommonFlags, args []string) int {
 	return a.emitSuccess(res)
 }
 
-func (a *App) downloadLogsToFile(ctx context.Context, client *apclient.Client, sandboxID, execID, stream string, startOffset, sliceSize int64, outPath string, overwrite bool) int {
+func (a *App) downloadLogsToFile(ctx context.Context, cf CommonFlags, client *apclient.Client, sandboxID, execID, stream string, startOffset, sliceSize int64, outPath string, overwrite bool) int {
+	ctxArgs := cf.contextArgs()
 	if !overwrite {
 		if _, err := os.Lstat(outPath); err == nil {
-			return a.emitError("logs", fmt.Errorf("%w: %s", apclient.ErrLocalExists, outPath), errorHint{SandboxID: sandboxID, ExecID: execID, SandboxPreserved: true})
+			return a.emitError("logs", fmt.Errorf("%w: %s", apclient.ErrLocalExists, outPath), errorHint{SandboxID: sandboxID, ExecID: execID, SandboxPreserved: true, ContextArgs: ctxArgs})
 		}
 	}
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-		return a.emitError("logs", err, errorHint{SandboxID: sandboxID, ExecID: execID, SandboxPreserved: true})
+		return a.emitError("logs", err, errorHint{SandboxID: sandboxID, ExecID: execID, SandboxPreserved: true, ContextArgs: ctxArgs})
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(outPath), ".apsbx-log-*")
 	if err != nil {
-		return a.emitError("logs", err, errorHint{SandboxID: sandboxID, ExecID: execID, SandboxPreserved: true})
+		return a.emitError("logs", err, errorHint{SandboxID: sandboxID, ExecID: execID, SandboxPreserved: true, ContextArgs: ctxArgs})
 	}
 	tmpPath := tmp.Name()
 	cleanup := true
@@ -446,51 +448,67 @@ func (a *App) downloadLogsToFile(ctx context.Context, client *apclient.Client, s
 	for {
 		sl, err := client.GetExecLogs(ctx, sandboxID, execID, stream, curOffset, sliceSize)
 		if err != nil {
-			return a.emitError("logs", err, errorHint{SandboxID: sandboxID, ExecID: execID, SandboxPreserved: true})
+			return a.emitError("logs", err, errorHint{SandboxID: sandboxID, ExecID: execID, SandboxPreserved: true, ContextArgs: ctxArgs})
 		}
 		if len(sl.Data) > 0 {
 			n, wErr := tmp.Write(sl.Data)
 			if wErr != nil {
-				return a.emitError("logs", wErr, errorHint{SandboxID: sandboxID, ExecID: execID, SandboxPreserved: true})
+				return a.emitError("logs", wErr, errorHint{SandboxID: sandboxID, ExecID: execID, SandboxPreserved: true, ContextArgs: ctxArgs})
 			}
 			written += int64(n)
 		}
 		slices++
 		last = sl
 		if sl.EOF {
+			curOffset = sl.NextOffset
 			break
 		}
-		if sl.NextOffset <= curOffset {
-			return a.emitError("logs", fmt.Errorf("%w: log pagination made no progress at offset %d", apclient.ErrIntegrity, curOffset), errorHint{SandboxID: sandboxID, ExecID: execID, SandboxPreserved: true})
+		if sl.NextOffset < curOffset {
+			return a.emitError("logs", fmt.Errorf("%w: log pagination moved backwards (%d < %d)", apclient.ErrIntegrity, sl.NextOffset, curOffset), errorHint{SandboxID: sandboxID, ExecID: execID, SandboxPreserved: true, ContextArgs: ctxArgs})
+		}
+		if sl.NextOffset == curOffset {
+			// Exec is still running and has emitted no additional bytes beyond curOffset yet.
+			// Save the verified snapshot cleanly instead of falsely reporting integrity corruption.
+			break
 		}
 		curOffset = sl.NextOffset
 	}
 	if err := tmp.Sync(); err != nil {
-		return a.emitError("logs", err, errorHint{SandboxID: sandboxID, ExecID: execID, SandboxPreserved: true})
+		return a.emitError("logs", err, errorHint{SandboxID: sandboxID, ExecID: execID, SandboxPreserved: true, ContextArgs: ctxArgs})
 	}
 	if err := tmp.Close(); err != nil {
-		return a.emitError("logs", err, errorHint{SandboxID: sandboxID, ExecID: execID, SandboxPreserved: true})
+		return a.emitError("logs", err, errorHint{SandboxID: sandboxID, ExecID: execID, SandboxPreserved: true, ContextArgs: ctxArgs})
 	}
-	if err := os.Rename(tmpPath, outPath); err != nil {
-		return a.emitError("logs", err, errorHint{SandboxID: sandboxID, ExecID: execID, SandboxPreserved: true})
+	if err := apclient.CommitTempFile(tmpPath, outPath, overwrite, 0o644); err != nil {
+		return a.emitError("logs", err, errorHint{SandboxID: sandboxID, ExecID: execID, SandboxPreserved: true, ContextArgs: ctxArgs})
 	}
 	cleanup = false
 
-	return a.emitSuccess(map[string]any{
-		"ok":           true,
-		"op":           "logs",
-		"sandboxId":    sandboxID,
-		"execId":       execID,
-		"stream":       stream,
-		"out":          outPath,
-		"bytesWritten": written,
-		"slices":       slices,
-		"totalBytes":   last.TotalBytes,
-		"emittedBytes": last.EmittedBytes,
-		"truncated":    last.Truncated,
-		"eof":          last.EOF,
-		"source":       last.Source,
-	})
+	res := map[string]any{
+		"ok":            true,
+		"op":            "logs",
+		"sandboxId":     sandboxID,
+		"execId":        execID,
+		"stream":        stream,
+		"out":           outPath,
+		"bytesWritten":  written,
+		"nextOffset":    curOffset,
+		"slices":        slices,
+		"totalBytes":    last.TotalBytes,
+		"emittedBytes":  last.EmittedBytes,
+		"truncated":     last.Truncated,
+		"eof":           last.EOF,
+		"moreAvailable": !last.EOF,
+		"partial":       !last.EOF,
+		"source":        last.Source,
+	}
+	if !last.EOF {
+		res["nextCommand"] = prependContextArgs([]string{
+			"apsbx", "logs", "--sandbox", sandboxID, "--exec", execID,
+			"--stream", stream, "--offset", fmt.Sprintf("%d", curOffset),
+		}, ctxArgs)
+	}
+	return a.emitSuccess(res)
 }
 
 func (a *App) cmdHistory(ctx context.Context, cf CommonFlags, args []string) int {

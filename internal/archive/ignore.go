@@ -2,6 +2,7 @@ package archive
 
 import (
 	"bufio"
+	"fmt"
 	"os"
 	"path"
 	"path/filepath"
@@ -34,20 +35,32 @@ type gitignoreRule struct {
 }
 
 // Matcher decides whether a relative POSIX path should be included or excluded during packing.
+// Precedence:
+//  1. --only scope (if set, restricts upload strictly to matching subtrees)
+//  2. --exclude (always wins over --only and --include)
+//  3. Default secret/VCS/cache exclusions (never bypassed for secrets/VCS by a parent-dir --include;
+//     only an exact file --include or --no-default-excludes overrides default secret/VCS exclusions)
+//  4. .gitignore rules (practical subset; bypassed by explicit --include)
 type Matcher struct {
 	disableDefaults  bool
 	disableGitignore bool
+	only             []string
 	includes         []string
 	excludes         []string
 	gitRules         map[string][]gitignoreRule // keyed by POSIX relative dir
 }
 
 // NewMatcher builds a workspace upload filter.
-func NewMatcher(disableDefaults, disableGitignore bool, includes, excludes []string) *Matcher {
+func NewMatcher(disableDefaults, disableGitignore bool, only, includes, excludes []string) *Matcher {
 	m := &Matcher{
 		disableDefaults:  disableDefaults,
 		disableGitignore: disableGitignore,
 		gitRules:         map[string][]gitignoreRule{},
+	}
+	for _, o := range only {
+		if norm := normalizeRelPattern(o); norm != "" {
+			m.only = append(m.only, norm)
+		}
 	}
 	for _, inc := range includes {
 		if norm := normalizeRelPattern(inc); norm != "" {
@@ -73,13 +86,18 @@ func normalizeRelPattern(p string) string {
 }
 
 // LoadGitignore reads a .gitignore inside relDir (POSIX relative dir, "" for root).
-func (m *Matcher) LoadGitignore(absDir, relDir string) {
+// Missing .gitignore is ignored; unreadable or corrupt .gitignore returns an explicit error.
+func (m *Matcher) LoadGitignore(absDir, relDir string) error {
 	if m.disableGitignore {
-		return
+		return nil
 	}
-	f, err := os.Open(filepath.Join(absDir, ".gitignore"))
+	p := filepath.Join(absDir, ".gitignore")
+	f, err := os.Open(p)
 	if err != nil {
-		return
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read .gitignore in %q: %w", relDir, err)
 	}
 	defer f.Close()
 
@@ -113,64 +131,90 @@ func (m *Matcher) LoadGitignore(absDir, relDir string) {
 		rule.pattern = trimmed
 		rules = append(rules, rule)
 	}
+	if err := sc.Err(); err != nil {
+		return fmt.Errorf("scan .gitignore in %q: %w", relDir, err)
+	}
 	if len(rules) > 0 {
 		m.gitRules[relDir] = rules
 	}
+	return nil
+}
+
+func hasTargetUnder(relPath string, targets []string) bool {
+	for _, t := range targets {
+		if t == relPath || strings.HasPrefix(t, relPath+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func isUnderAny(relPath string, targets []string) bool {
+	for _, t := range targets {
+		if relPath == t || strings.HasPrefix(relPath, t+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Matcher) isExactInclude(relPath string) bool {
+	for _, inc := range m.includes {
+		if relPath == inc {
+			return true
+		}
+	}
+	return false
 }
 
 // HasExplicitIncludeUnder returns true if any --include target equals relPath or lies inside relPath.
 func (m *Matcher) HasExplicitIncludeUnder(relPath string) bool {
-	for _, inc := range m.includes {
-		if inc == relPath || strings.HasPrefix(inc, relPath+"/") {
-			return true
-		}
-	}
-	return false
+	return hasTargetUnder(relPath, m.includes)
 }
 
-func (m *Matcher) isExplicitlyIncluded(relPath string) bool {
-	for _, inc := range m.includes {
-		if relPath == inc || strings.HasPrefix(relPath, inc+"/") {
-			return true
-		}
-	}
-	return false
+func (m *Matcher) isIncludedPrefix(relPath string) bool {
+	return isUnderAny(relPath, m.includes)
 }
 
 // ShouldExclude returns (excluded, reason) for a POSIX relative path.
 func (m *Matcher) ShouldExclude(relPath string, isDir bool) (bool, string) {
-	if m.isExplicitlyIncluded(relPath) {
-		return false, ""
-	}
-	// If this is a directory that holds an explicitly included descendant, do not prune it.
-	if isDir && m.HasExplicitIncludeUnder(relPath) {
-		return false, ""
+	// 1. --only restricts upload strictly to the chosen subtrees (still subject to --exclude and secret filters).
+	if len(m.only) > 0 {
+		if !isUnderAny(relPath, m.only) && !(isDir && hasTargetUnder(relPath, m.only)) {
+			return true, "user:scope"
+		}
 	}
 
 	base := path.Base(relPath)
 
-	// 1. Explicit user --exclude patterns always take precedence over defaults.
+	// 2. Explicit user --exclude patterns ALWAYS take highest precedence over --only and --include.
 	for _, pat := range m.excludes {
 		if matchPattern(pat, relPath, base) {
 			return true, "user:exclude"
 		}
 	}
 
-	// 2. Default hard-excludes (secrets, VCS, dependency caches).
+	// 3. Default hard-excludes (secrets, VCS, dependency caches).
+	// Parent-directory --include MUST NEVER silently bypass default secret/VCS exclusions for children.
 	if !m.disableDefaults {
+		var reason string
 		if isDir {
-			if reason, ok := DefaultHardExcludeDirs[base]; ok {
-				return true, reason
-			}
+			reason = DefaultHardExcludeDirs[base]
 		} else {
-			if reason := matchDefaultSecretOrJunkFile(base); reason != "" {
+			reason = matchDefaultSecretOrJunkFile(base)
+		}
+		if reason != "" {
+			allowed := m.isExactInclude(relPath) ||
+				(isDir && m.HasExplicitIncludeUnder(relPath)) ||
+				(reason == "default:cache" && m.isIncludedPrefix(relPath))
+			if !allowed {
 				return true, reason
 			}
 		}
 	}
 
-	// 3. .gitignore rules from root down to parent directory.
-	if !m.disableGitignore {
+	// 4. .gitignore rules (practical subset). Explicit --include overrides .gitignore.
+	if !m.disableGitignore && !m.isIncludedPrefix(relPath) && !(isDir && m.HasExplicitIncludeUnder(relPath)) {
 		ignored := false
 		for _, dir := range ancestorDirs(relPath) {
 			for _, rule := range m.gitRules[dir] {

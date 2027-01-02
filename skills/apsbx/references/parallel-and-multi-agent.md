@@ -4,11 +4,11 @@ Load this reference during **Phase 2 (Proposal & Battle)** and **Phase 3 (Execut
 
 **Keep full freedom**: these topologies work with **any** CLI coding Agent (Codex, OMP, Pi, Claude Code, OpenCode, Aider, custom Agents) and **any** registered template. No special CLI batch DSL, local daemon, or AP protocol change is required—everything composes from explicit `apsbx` primitives.
 
-## 1. Check Quotas First (From `apsbx doctor`)
+## 1. Check Quotas First (From `apsbx doctor` + User Confirmation)
 
-Before proposing any parallel or multi-Agent shape, read four numbers from `apsbx doctor`:
-- `quotas.callerMaxActive` & `quotas.callerMaxQueued` — limits how many sandboxes can run or wait at once.
-- `capabilities.allowedNetworks` & `gateway` limits (`maxConcurrent`, `maxRequests`, `models`) — limits whether concurrent LLM calls can share one sandbox or require separate sandboxes.
+Before proposing any parallel or multi-Agent shape, read what `apsbx doctor` actually provides—and recognize what it does **not** expose:
+- **Returned by `apsbx doctor`**: `quotas.callerMaxActive`, `quotas.callerMaxQueued`, `quotas.globalMaxActive`, `quotas.globalMaxQueued`, `capabilities.allowedNetworks`, and `capabilities.modelCapabilityEnabled`.
+- **NOT returned by `apsbx doctor`**: per-caller gateway `models`, `maxConcurrent`, and `maxRequests` (these are admin-configured Caller policy fields on AP `baseline-v2.72`). Never pretend you read them from `doctor` or guess them—ask the user/admin if unknown, or verify with a short smoke exec before launching high-concurrency paid runs.
 - **Protocol honesty**: `baseline-v2.72` only registers `responses` on AP Gateway; newer AP deployments may add `chat`/`messages` depending on configured upstream slots. Never assume every Agent API protocol works on a site without verifying via a quick 10-second smoke exec.
 
 ## 2. Choose the Right Topology (Explain in Plain Language to the User)
@@ -32,11 +32,11 @@ Propose the multi-Agent layout that matches the user's real goal (never force mu
 ## 3. Battle Rules (Push Back When a Request Hits These Traps)
 
 - **Multiple Agents editing code concurrently inside one sandbox** → Push back to **Plan B** (one sandbox per writer) or **Single-Sandbox Serial**; same-workspace parallel writes corrupt diffs.
-- **Plan A concurrent LLM calls when `gateway.maxConcurrent == 1`** → Push back to **Serial Multi-Round** (same sandbox, zero 429 contention) or **Plan B** (separate gateway grants, explain cost).
+- **Plan A concurrent LLM calls when caller gateway `maxConcurrent == 1` (or unknown)** → Push back to **Serial Multi-Round** (same sandbox, zero 429 contention) or **Plan B** (separate gateway grants, explain cost), or confirm/smoke-test `maxConcurrent` first.
 - **Holding all `callerMaxActive` slots while waiting for another sandbox** (e.g. `maxActive == 2`, holding A + B active while trying to create verification sandbox C) → Explain slot order: finish, verify-download, and `delete --wait` A or B before creating C.
 - **Waiting for the slowest sandbox before downloading the fast one** → Push back immediately. Default idle timeout is **300s**, and `inspect`/`logs`/`download` do **not** extend it. Always **start on ready, harvest & `delete --wait` on finish**.
 - **Sharing one writable Agent home/state dir across concurrent children in Plan A** → Copy `/work/inputs/<agent-base>` into per-child writable copies under `/work/cache/<agent>-home-<role>` to avoid SQLite/history/cache write contention (still not a security boundary).
-- **Unverified concurrency honesty**: sequential multi-session resume in one sandbox is verified; concurrent two-Codex inference + parallel `resume` inside one Exec should be treated as unverified on a new deployment—run a short smoke check first to observe `429` or state-lock behavior before long paid runs.
+- **Verification boundary**: 2-way concurrent Codex exec + round-2 concurrent explicit `resume` (with per-child `CODEX_HOME`) and 2-sandbox parallel heterogeneous harvest have been verified on AP `baseline-v2.72` when caller `maxConcurrent >= 2` and `maxActive >= 2`; for higher fan-out or other Agents/models, run a short smoke check first before long paid runs.
 
 ## 4. Safe Execution Mechanics (Using Existing `apsbx` Commands)
 
@@ -79,7 +79,7 @@ Propose the multi-Agent layout that matches the user's real goal (never force mu
    apsbx create --template <tpl-b> --network <net-b> --ttl 3600 --label task=fix-42 --label role=cand-b
    ```
 2. Target every operation explicitly with `--sandbox <id>` (labels are for discovery via `apsbx list --label task=fix-42`, never a unique lock or delete authority).
-3. As soon as each sandbox is `ready`, upload its inputs and launch its `exec` (omit `--wait` to submit concurrently, or drive each sandbox in parallel host workers). When uploading a repo for patch generation (since `apsbx upload` excludes `.git/` by default), initialize a throwaway baseline commit inside `/work/workspace` before running the Agent so `git add -N . && git diff > /work/outputs/candidate.patch` works cleanly.
+3. As soon as each sandbox is `ready`, upload its inputs and launch its `exec` (omit `--wait` to submit concurrently, or drive each sandbox in parallel host workers). When uploading a repo for patch generation (since `apsbx upload` excludes `.git/` by default), initialize a throwaway baseline commit inside `/work/workspace`, record `git rev-parse HEAD > /work/inputs/base-commit.sha`, and after the Agent finishes run `git add -N . && git diff --binary "$(cat /work/inputs/base-commit.sha)" > /work/outputs/candidate.patch` (captures committed, staged, unstaged, and new files without ignoring errors).
 4. Poll active sandboxes with `apsbx wait --sandbox <id> --exec <execId> --wait-ms 30000` (bounded single poll—timeout means still running, not failed).
 5. **Immediate per-sandbox harvest & release**: as soon as ANY sandbox finishes, `download`/`export` into its own local folder (`./sandbox-outputs/<role>/`), verify exit `0`, and run `apsbx delete --sandbox <id> --wait` right away to free slots and avoid 300s idle expiry. If a download fails (`exit 7`), keep ONLY that sandbox alive, report its `deadlineAt`, and do not cancel or alter siblings.
 6. **Isolated recovery on disconnect / exit `10`**: inspect ONLY the affected sandbox via `apsbx recover --list --sandbox <id>` and `apsbx recover --sandbox <id> --exec-key <opKey>`—never replay the whole batch or duplicate paid runs.

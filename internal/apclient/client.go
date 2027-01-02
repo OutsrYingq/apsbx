@@ -146,6 +146,11 @@ func (c *Client) BaseURL() string {
 }
 
 func (c *Client) newRequest(ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {
+	// Wrap non-nil mutating bodies in io.NopCloser so Go's http.NewRequest does NOT
+	// auto-populate req.GetBody and silently replay keyed writes on keep-alive errors.
+	if body != nil && method != http.MethodGet && method != http.MethodHead {
+		body = io.NopCloser(body)
+	}
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
 	if err != nil {
 		return nil, err
@@ -191,10 +196,10 @@ func (c *Client) doJSON(ctx context.Context, method, path string, headers map[st
 	}
 	data, err := readBounded(resp.Body, MaxJSONBodyBytes)
 	if err != nil {
-		return resp.StatusCode, fmt.Errorf("read response body: %w", err)
+		return resp.StatusCode, fmt.Errorf("%w: read response body: %v", ErrAmbiguousResponse, err)
 	}
 	if err := json.Unmarshal(data, out); err != nil {
-		return resp.StatusCode, fmt.Errorf("decode response json: %w", err)
+		return resp.StatusCode, fmt.Errorf("%w: decode response json: %v", ErrAmbiguousResponse, err)
 	}
 	return resp.StatusCode, nil
 }
@@ -293,6 +298,9 @@ func (c *Client) CreateSandbox(ctx context.Context, createKey string, req Sandbo
 	status, err := c.doJSON(ctx, http.MethodPost, "/v1/sandboxes", map[string]string{
 		"Idempotency-Key": createKey,
 	}, req, []int{http.StatusOK, http.StatusAccepted}, &out)
+	if err == nil && strings.TrimSpace(out.ID) == "" {
+		return out, status, fmt.Errorf("%w: sandbox create receipt missing id", ErrAmbiguousResponse)
+	}
 	return out, status, err
 }
 
@@ -389,10 +397,13 @@ func (c *Client) Upload(ctx context.Context, sandboxID, uploadKey, mode, target,
 	}
 	data, err := readBounded(resp.Body, MaxJSONBodyBytes)
 	if err != nil {
-		return out, resp.StatusCode, fmt.Errorf("read upload receipt: %w", err)
+		return out, resp.StatusCode, fmt.Errorf("%w: read upload receipt: %v", ErrAmbiguousResponse, err)
 	}
 	if err := json.Unmarshal(data, &out); err != nil {
-		return out, resp.StatusCode, fmt.Errorf("decode upload receipt: %w", err)
+		return out, resp.StatusCode, fmt.Errorf("%w: decode upload receipt: %v", ErrAmbiguousResponse, err)
+	}
+	if strings.TrimSpace(out.Status) == "" {
+		return out, resp.StatusCode, fmt.Errorf("%w: upload receipt missing status", ErrAmbiguousResponse)
 	}
 	return out, resp.StatusCode, nil
 }
@@ -509,13 +520,8 @@ func (c *Client) DownloadFile(ctx context.Context, sandboxID, remotePath, outPat
 		return res, fmt.Errorf("close temp file: %w", err)
 	}
 
-	if !overwrite {
-		if _, err := os.Lstat(outPath); err == nil {
-			return res, fmt.Errorf("%w: %s (pass --overwrite to replace)", ErrLocalExists, outPath)
-		}
-	}
-	if err := os.Rename(tmpPath, outPath); err != nil {
-		return res, fmt.Errorf("commit downloaded file: %w", err)
+	if err := CommitTempFile(tmpPath, outPath, overwrite, 0o644); err != nil {
+		return res, err
 	}
 	cleanupTmp = false
 
@@ -542,6 +548,9 @@ func (c *Client) CreateExec(ctx context.Context, sandboxID, opKey string, req Sa
 	status, err := c.doJSON(ctx, http.MethodPost, path, map[string]string{
 		"Idempotency-Key": opKey,
 	}, req, []int{http.StatusOK, http.StatusAccepted}, &out)
+	if err == nil && strings.TrimSpace(out.ExecID) == "" {
+		return out, status, fmt.Errorf("%w: exec receipt missing execId", ErrAmbiguousResponse)
+	}
 	return out, status, err
 }
 
@@ -693,6 +702,21 @@ func (c *Client) GetExecLogs(ctx context.Context, sandboxID, execID, stream stri
 	data, err := readBounded(resp.Body, limit)
 	if err != nil {
 		return slice, fmt.Errorf("%w: read log slice: %v", ErrIntegrity, err)
+	}
+	if gotOffset != offset {
+		return slice, fmt.Errorf("%w: log slice offset %d != requested %d", ErrIntegrity, gotOffset, offset)
+	}
+	if gotOffset < 0 || nextOffset < gotOffset || totalBytes < 0 || emittedBytes < 0 {
+		return slice, fmt.Errorf("%w: invalid negative or decreasing log slice headers (offset=%d next=%d total=%d emitted=%d)", ErrIntegrity, gotOffset, nextOffset, totalBytes, emittedBytes)
+	}
+	if nextOffset > totalBytes {
+		return slice, fmt.Errorf("%w: log slice nextOffset %d exceeds totalBytes %d", ErrIntegrity, nextOffset, totalBytes)
+	}
+	if emittedBytes < totalBytes {
+		return slice, fmt.Errorf("%w: log slice emittedBytes %d < totalBytes %d", ErrIntegrity, emittedBytes, totalBytes)
+	}
+	if eof && nextOffset != totalBytes {
+		return slice, fmt.Errorf("%w: log slice eof=true but nextOffset %d != totalBytes %d", ErrIntegrity, nextOffset, totalBytes)
 	}
 	if gotOffset+int64(len(data)) != nextOffset {
 		return slice, fmt.Errorf("%w: log slice offset mismatch: %d + %d != %d", ErrIntegrity, gotOffset, len(data), nextOffset)

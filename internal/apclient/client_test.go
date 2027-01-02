@@ -13,6 +13,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -269,5 +271,127 @@ func TestGetExecLogsVerifiesSliceSHA256(t *testing.T) {
 	_, err = c.GetExecLogs(context.Background(), "sbx-1", "ex-1", "stdout", 0, 1024)
 	if !errors.Is(err, ErrIntegrity) {
 		t.Fatalf("expected ErrIntegrity on tampered log slice, got %v", err)
+	}
+}
+
+func TestMutatingRequestDisablesTransportAutoReplayGetBody(t *testing.T) {
+	c, err := New(Config{BaseURL: "https://ap.example.internal", Token: "tok"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := c.newRequest(context.Background(), http.MethodPost, "/v1/sandboxes", bytes.NewReader([]byte(`{"template":"linux-dev"}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.GetBody != nil {
+		t.Fatalf("POST request must have nil GetBody to prevent silent HTTP transport replay")
+	}
+	delReq, err := c.newRequest(context.Background(), http.MethodDelete, "/v1/sandboxes/sbx-1", bytes.NewReader([]byte(`{}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if delReq.GetBody != nil {
+		t.Fatalf("DELETE request must have nil GetBody")
+	}
+}
+
+func TestGetExecLogsRejectsInvalidOffsetAndTotalInvariants(t *testing.T) {
+	cases := []struct {
+		name         string
+		reqOffset    int64
+		respOffset   string
+		respNext     string
+		respTotal    string
+		respEmitted  string
+		respEOF      string
+		body         string
+	}{
+		{"offset_mismatch", 5, "0", "4", "10", "10", "false", "abcd"},
+		{"next_exceeds_total", 0, "0", "4", "3", "3", "false", "abcd"},
+		{"eof_before_total", 0, "0", "4", "10", "10", "true", "abcd"},
+		{"emitted_less_than_total", 0, "0", "4", "10", "5", "false", "abcd"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				sum := sha256.Sum256([]byte(tc.body))
+				w.Header().Set("X-AP-Stream", "stdout")
+				w.Header().Set("X-AP-Offset", tc.respOffset)
+				w.Header().Set("X-AP-Next-Offset", tc.respNext)
+				w.Header().Set("X-AP-Total-Bytes", tc.respTotal)
+				w.Header().Set("X-AP-Emitted-Bytes", tc.respEmitted)
+				w.Header().Set("X-AP-Truncated", "false")
+				w.Header().Set("X-AP-EOF", tc.respEOF)
+				w.Header().Set("X-AP-Slice-SHA256", hex.EncodeToString(sum[:]))
+				w.Header().Set("X-AP-Source", "sandbox")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			c, err := New(Config{BaseURL: srv.URL, Token: "tok"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = c.GetExecLogs(context.Background(), "sbx-1", "ex-1", "stdout", tc.reqOffset, 1024)
+			if !errors.Is(err, ErrIntegrity) {
+				t.Fatalf("case %s: expected ErrIntegrity, got %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestCommitTempFileConcurrentAtomicNoOverwrite(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "report.md")
+
+	const workers = 16
+	var (
+		wg        sync.WaitGroup
+		succeeded atomic.Int32
+		conflicts atomic.Int32
+		otherErr  atomic.Int32
+	)
+	start := make(chan struct{})
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			tmp, err := os.CreateTemp(dir, ".race-*.tmp")
+			if err != nil {
+				otherErr.Add(1)
+				return
+			}
+			tmpPath := tmp.Name()
+			defer os.Remove(tmpPath)
+			payload := fmt.Sprintf("worker-%02d-payload\n", id)
+			_, _ = tmp.WriteString(payload)
+			_ = tmp.Sync()
+			_ = tmp.Close()
+
+			<-start
+			err = CommitTempFile(tmpPath, dst, false, 0o644)
+			if err == nil {
+				succeeded.Add(1)
+			} else if errors.Is(err, ErrLocalExists) {
+				conflicts.Add(1)
+			} else {
+				otherErr.Add(1)
+				t.Errorf("worker %d unexpected err: %v", id, err)
+			}
+		}(i)
+	}
+
+	close(start)
+	wg.Wait()
+
+	if succeeded.Load() != 1 || conflicts.Load() != workers-1 || otherErr.Load() != 0 {
+		t.Fatalf("expected exactly 1 success and %d ErrLocalExists conflicts, got ok=%d conflicts=%d other=%d",
+			workers-1, succeeded.Load(), conflicts.Load(), otherErr.Load())
+	}
+	raw, err := os.ReadFile(dst)
+	if err != nil || len(raw) == 0 {
+		t.Fatalf("expected intact committed file, got len=%d err=%v", len(raw), err)
 	}
 }

@@ -9,6 +9,7 @@ REPO="${APSBX_REPO:-OutsrYingq/apsbx}"
 VERSION="${APSBX_VERSION:-latest}"
 INSTALL_DIR="${APSBX_INSTALL_DIR:-${HOME}/.local/bin}"
 SKILL_TARGET="${APSBX_SKILL_TARGET:-agents}"
+SKILL_OVERWRITE="${APSBX_SKILL_OVERWRITE:-0}"
 
 if [ -z "$REPO" ]; then
   echo "error: set APSBX_REPO='OutsrYingq/apsbx' (e.g. export APSBX_REPO='your-user/apsbx')" >&2
@@ -62,5 +63,12 @@ mv -f "${TMPDIR_WORK}/${ASSET}" "${INSTALL_DIR}/apsbx"
 echo "Installed apsbx to ${INSTALL_DIR}/apsbx"
 
 if [ "${SKILL_TARGET}" != "none" ]; then
-  "${INSTALL_DIR}/apsbx" skill install --target "${SKILL_TARGET}" --overwrite
+  SKILL_ARGS=(skill install --target "${SKILL_TARGET}")
+  if [ "${SKILL_OVERWRITE}" = "1" ] || [ "${SKILL_OVERWRITE}" = "true" ]; then
+    SKILL_ARGS+=(--overwrite)
+  fi
+  if ! "${INSTALL_DIR}/apsbx" "${SKILL_ARGS[@]}"; then
+    echo "note: apsbx binary was installed, but existing customized Skill files were preserved." >&2
+    echo "      Run '${INSTALL_DIR}/apsbx skill status --target ${SKILL_TARGET}' or re-run with '--overwrite' to replace them." >&2
+  fi
 fi

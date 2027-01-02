@@ -17,18 +17,19 @@ import (
 
 func (a *App) cmdUpload(ctx context.Context, cf CommonFlags, args []string) int {
 	var (
-		sandboxID              string
-		srcDir                 string
-		srcFile                string
-		dest                   string
-		dryRun                 bool
-		includeIgnored         bool
-		noDefaultExcludes      bool
-		uploadKey              string
-		includesFlag           stringListFlag
-		excludesFlag           stringListFlag
-		maxCompressedBytes     int64
-		maxUncompressedBytes   int64
+		sandboxID            string
+		srcDir               string
+		srcFile              string
+		dest                 string
+		dryRun               bool
+		includeIgnored       bool
+		noDefaultExcludes    bool
+		uploadKey            string
+		onlyFlag             stringListFlag
+		includesFlag         stringListFlag
+		excludesFlag         stringListFlag
+		maxCompressedBytes   int64
+		maxUncompressedBytes int64
 	)
 	fs := a.newSubFlagSet("upload", &cf)
 	fs.StringVar(&sandboxID, "sandbox", "", "Sandbox ID (required unless --dry-run)")
@@ -39,8 +40,9 @@ func (a *App) cmdUpload(ctx context.Context, cf CommonFlags, args []string) int 
 	fs.BoolVar(&includeIgnored, "include-ignored", false, "Do not apply .gitignore rules (default secret exclusions still apply unless --no-default-excludes)")
 	fs.BoolVar(&noDefaultExcludes, "no-default-excludes", false, "Disable default secret/cache exclusions (use with caution)")
 	fs.StringVar(&uploadKey, "key", "", "Optional explicit Idempotency-Key for upload")
-	fs.Var(&includesFlag, "include", "Repeatable relative path/prefix to explicitly include")
-	fs.Var(&excludesFlag, "exclude", "Repeatable relative pattern to exclude")
+	fs.Var(&onlyFlag, "only", "Repeatable relative path/prefix restricting upload strictly to these subtrees (still enforces --exclude and secret exclusions)")
+	fs.Var(&includesFlag, "include", "Repeatable relative path/prefix to un-ignore (.gitignore/caches); exact file path allows overriding a default exclusion (never overrides --exclude)")
+	fs.Var(&excludesFlag, "exclude", "Repeatable relative pattern to exclude (highest precedence)")
 	fs.Int64Var(&maxCompressedBytes, "max-compressed-bytes", archive.DefaultMaxUploadCompressedBytes, "Local compressed upload limit check (bytes)")
 	fs.Int64Var(&maxUncompressedBytes, "max-uncompressed-bytes", archive.DefaultMaxUploadUncompressedBytes, "Local uncompressed upload limit check (bytes)")
 
@@ -72,6 +74,7 @@ func (a *App) cmdUpload(ctx context.Context, cf CommonFlags, args []string) int 
 		packRes, err := archive.PackDir(srcDir, archive.PackOptions{
 			DisableDefaultExcludes: noDefaultExcludes,
 			DisableGitignore:       includeIgnored,
+			Only:                   onlyFlag,
 			Includes:               includesFlag,
 			Excludes:               excludesFlag,
 			DryRun:                 dryRun,
@@ -196,6 +199,7 @@ func (a *App) sendUpload(ctx context.Context, cf CommonFlags, sandboxID, uploadK
 			SandboxID:     sandboxID,
 			UploadKey:     uploadKey,
 			MutatingWrite: true,
+			ContextArgs:   cf.contextArgs(),
 		})
 	}
 
@@ -260,6 +264,7 @@ func (a *App) cmdDownload(ctx context.Context, cf CommonFlags, args []string) in
 			DeadlineAt:       deadlineAt,
 			RemotePath:       remotePath,
 			OutDir:           filepath.Dir(outPath),
+			ContextArgs:      cf.contextArgs(),
 		})
 	}
 
@@ -274,15 +279,16 @@ func (a *App) cmdDownload(ctx context.Context, cf CommonFlags, args []string) in
 
 func (a *App) cmdExport(ctx context.Context, cf CommonFlags, args []string) int {
 	var (
-		sandboxID    string
-		outDir       string
-		archiveOnly  bool
-		archiveOut   string
-		manifestOut  string
-		overwrite    bool
-		expectedPod  string
-		pathsFlag    stringListFlag
-		excludesFlag stringListFlag
+		sandboxID            string
+		outDir               string
+		archiveOnly          bool
+		archiveOut           string
+		manifestOut          string
+		overwrite            bool
+		expectedPod          string
+		maxUncompressedBytes int64
+		pathsFlag            stringListFlag
+		excludesFlag         stringListFlag
 	)
 	fs := a.newSubFlagSet("export", &cf)
 	fs.StringVar(&sandboxID, "sandbox", "", "Required: sandbox ID")
@@ -294,6 +300,7 @@ func (a *App) cmdExport(ctx context.Context, cf CommonFlags, args []string) int 
 	fs.StringVar(&manifestOut, "manifest-out", "", "Optional destination path to save verified manifest JSON")
 	fs.BoolVar(&overwrite, "overwrite", false, "Allow overwriting existing local files")
 	fs.StringVar(&expectedPod, "pod-uid", "", "Optional expected podUid (defaults to live GET /v1/sandboxes/{id})")
+	fs.Int64Var(&maxUncompressedBytes, "max-uncompressed-bytes", archive.DefaultMaxExportUncompressedBytes, "Max uncompressed export bytes allowed locally (default: 512 MiB)")
 
 	if ok, code := a.parseSubFlags("export", fs, args, false); !ok {
 		return code
@@ -325,25 +332,27 @@ func (a *App) cmdExport(ctx context.Context, cf CommonFlags, args []string) int 
 
 	// Read-only inspect before export to pin expectedPodUID and capture deadlineAt for failure reporting.
 	deadlineAt := ""
+	expectedPod = strings.TrimSpace(expectedPod)
 	if sbx, sErr := client.GetSandbox(ctx, sandboxID); sErr == nil {
 		if expectedPod == "" && sbx.PodUID != nil {
-			expectedPod = *sbx.PodUID
+			expectedPod = strings.TrimSpace(*sbx.PodUID)
 		}
 		if sbx.DeadlineAt != nil {
 			deadlineAt = *sbx.DeadlineAt
 		}
 	}
+	podUIDVerified := expectedPod != ""
 
 	// Pre-check archive-out / manifest-out overwrite before streaming.
 	if !overwrite {
 		if archiveOnly {
 			if _, err := os.Lstat(archiveOut); err == nil {
-				return a.emitError("export", fmt.Errorf("%w: %s", apclient.ErrLocalExists, archiveOut), errorHint{SandboxID: sandboxID, SandboxPreserved: true, DeadlineAt: deadlineAt})
+				return a.emitError("export", fmt.Errorf("%w: %s", apclient.ErrLocalExists, archiveOut), errorHint{SandboxID: sandboxID, SandboxPreserved: true, DeadlineAt: deadlineAt, ContextArgs: cf.contextArgs()})
 			}
 		}
 		if manifestOut != "" {
 			if _, err := os.Lstat(manifestOut); err == nil {
-				return a.emitError("export", fmt.Errorf("%w: %s", apclient.ErrLocalExists, manifestOut), errorHint{SandboxID: sandboxID, SandboxPreserved: true, DeadlineAt: deadlineAt})
+				return a.emitError("export", fmt.Errorf("%w: %s", apclient.ErrLocalExists, manifestOut), errorHint{SandboxID: sandboxID, SandboxPreserved: true, DeadlineAt: deadlineAt, ContextArgs: cf.contextArgs()})
 			}
 		}
 	}
@@ -363,6 +372,7 @@ func (a *App) cmdExport(ctx context.Context, cf CommonFlags, args []string) int 
 			SandboxID:        sandboxID,
 			SandboxPreserved: true,
 			DeadlineAt:       deadlineAt,
+			ContextArgs:      cf.contextArgs(),
 		})
 	}
 	cleanupArchive := true
@@ -373,31 +383,33 @@ func (a *App) cmdExport(ctx context.Context, cf CommonFlags, args []string) int 
 	}()
 
 	extractRes, err := archive.VerifyAndExtractExport(expRes.ArchivePath, expRes.Manifest, archive.ExtractOptions{
-		OutDir:      outDir,
-		Overwrite:   overwrite,
-		ArchiveOnly: archiveOnly,
+		OutDir:               outDir,
+		Overwrite:            overwrite,
+		ArchiveOnly:          archiveOnly,
+		MaxUncompressedBytes: maxUncompressedBytes,
 	})
 	if err != nil {
 		return a.emitError("export", err, errorHint{
 			SandboxID:        sandboxID,
 			SandboxPreserved: true,
 			DeadlineAt:       deadlineAt,
+			ContextArgs:      cf.contextArgs(),
 		})
 	}
 
 	if archiveOnly {
 		if err := os.MkdirAll(filepath.Dir(archiveOut), 0o755); err != nil {
-			return a.emitError("export", err, errorHint{SandboxID: sandboxID, SandboxPreserved: true, DeadlineAt: deadlineAt})
+			return a.emitError("export", err, errorHint{SandboxID: sandboxID, SandboxPreserved: true, DeadlineAt: deadlineAt, ContextArgs: cf.contextArgs()})
 		}
-		if err := os.Rename(expRes.ArchivePath, archiveOut); err != nil {
-			return a.emitError("export", err, errorHint{SandboxID: sandboxID, SandboxPreserved: true, DeadlineAt: deadlineAt})
+		if err := apclient.CommitTempFile(expRes.ArchivePath, archiveOut, overwrite, 0o644); err != nil {
+			return a.emitError("export", err, errorHint{SandboxID: sandboxID, SandboxPreserved: true, DeadlineAt: deadlineAt, ContextArgs: cf.contextArgs()})
 		}
 		cleanupArchive = false
 	}
 
 	if manifestOut != "" {
 		if err := writeBytesAtomic(manifestOut, expRes.ManifestRaw, overwrite); err != nil {
-			return a.emitError("export", err, errorHint{SandboxID: sandboxID, SandboxPreserved: true, DeadlineAt: deadlineAt})
+			return a.emitError("export", err, errorHint{SandboxID: sandboxID, SandboxPreserved: true, DeadlineAt: deadlineAt, ContextArgs: cf.contextArgs()})
 		}
 	}
 
@@ -406,12 +418,16 @@ func (a *App) cmdExport(ctx context.Context, cf CommonFlags, args []string) int 
 		"op":                "export",
 		"sandboxId":         sandboxID,
 		"podUid":            expRes.Manifest.PodUID,
+		"podUidVerified":    podUIDVerified,
 		"source":            expRes.Manifest.Source,
 		"archiveBytes":      expRes.ArchiveBytes,
 		"archiveSha256":     expRes.ArchiveSHA256,
 		"uncompressedBytes": expRes.Manifest.UncompressedBytes,
 		"entryCount":        expRes.Manifest.EntryCount,
 		"extraction":        extractRes,
+	}
+	if !podUIDVerified {
+		out["warning"] = "pre-export sandbox lookup did not provide expected podUid; verified non-empty manifest podUid only"
 	}
 	if archiveOnly {
 		out["archiveOut"] = archiveOut
@@ -503,7 +519,7 @@ func writeBytesAtomic(dst string, data []byte, overwrite bool) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, dst); err != nil {
+	if err := apclient.CommitTempFile(tmpPath, dst, overwrite, 0o644); err != nil {
 		return err
 	}
 	cleanup = false

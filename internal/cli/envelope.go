@@ -58,6 +58,7 @@ type errorHint struct {
 	DeadlineAt       string
 	RemotePath       string
 	OutDir           string
+	ContextArgs      []string
 }
 
 func writeJSON(w io.Writer, v any) int {
@@ -140,15 +141,29 @@ func classifyError(op string, err error, hint errorHint) (int, ErrorOutput) {
 			out.Message = apiErr.Message
 		}
 
-		// Unknown / ambiguous write outcome
-		if apiErr.IsUnknown() || (hint.MutatingWrite && apiErr.Status >= 502 && apiErr.Status <= 504) {
-			out.Category = "unknown"
-			out.RetrySafe = false
-			if apiErr.Code == "SANDBOX_OPERATION_UNKNOWN" {
-				out.WriteFenced = true
+		// Unknown / ambiguous outcome: ONLY mutating writes enter write-fenced unknown recovery.
+		// Read operations (download, export, logs, wait, inspect, list) hitting 502/504/SANDBOX_OPERATION_UNKNOWN
+		// have no idempotency key and do NOT trigger write fences; direct the caller to retry the read cleanly.
+		if apiErr.IsUnknown() {
+			if hint.MutatingWrite {
+				out.Category = "unknown"
+				out.RetrySafe = false
+				if apiErr.Code == "SANDBOX_OPERATION_UNKNOWN" {
+					out.WriteFenced = true
+				}
+				attachRecoverHint(&out, hint)
+				return ExitUnknown, out
 			}
-			attachRecoverHint(&out, hint)
-			return ExitUnknown, out
+			out.RetrySafe = true
+			out.WriteFenced = false
+			if hint.SandboxPreserved {
+				out.Category = "integrity_or_io"
+				out.NextAction = "retry_read_without_deleting_sandbox"
+				return ExitIntegrityIO, out
+			}
+			out.Category = "internal"
+			out.NextAction = "retry_read"
+			return ExitInternal, out
 		}
 
 		switch apiErr.Status {
@@ -161,7 +176,7 @@ func classifyError(op string, err error, hint errorHint) (int, ErrorOutput) {
 				out.NextAction = "check_sandbox_token"
 			} else {
 				out.NextAction = "check_caller_capabilities"
-				out.NextCommand = []string{"apsbx", "doctor"}
+				out.NextCommand = prependContextArgs([]string{"apsbx", "doctor"}, hint.ContextArgs)
 			}
 			return ExitAuthForbidden, out
 		case 404:
@@ -203,7 +218,7 @@ func classifyError(op string, err error, hint errorHint) (int, ErrorOutput) {
 			case "SANDBOX_INTERNET_CAPABILITY_DISABLED", "SANDBOX_MODEL_CAPABILITY_DISABLED", "SANDBOX_INJECT_GATEWAY_DISALLOWED":
 				out.Category = "auth_or_forbidden"
 				out.NextAction = "check_allowed_networks"
-				out.NextCommand = []string{"apsbx", "doctor"}
+				out.NextCommand = prependContextArgs([]string{"apsbx", "doctor"}, hint.ContextArgs)
 				return ExitAuthForbidden, out
 			default:
 				out.Category = "conflict_or_limit"
@@ -222,7 +237,7 @@ func classifyError(op string, err error, hint errorHint) (int, ErrorOutput) {
 				if outDir == "" {
 					outDir = "./sandbox-outputs"
 				}
-				out.NextCommand = []string{"apsbx", "export", "--sandbox", hint.SandboxID, "--path", hint.RemotePath, "--out-dir", outDir}
+				out.NextCommand = prependContextArgs([]string{"apsbx", "export", "--sandbox", hint.SandboxID, "--path", hint.RemotePath, "--out-dir", outDir}, hint.ContextArgs)
 				return ExitConflictLimit, out
 			}
 			if hint.MutatingWrite {
@@ -239,10 +254,15 @@ func classifyError(op string, err error, hint errorHint) (int, ErrorOutput) {
 		}
 	}
 
-	// Transport timeout/disconnect during a mutating POST is always UNKNOWN (never safe to invent a new key).
-	if hint.MutatingWrite && isTransportOrContextErr(err) {
+	// Transport timeout/disconnect or malformed 2xx receipt during a mutating POST is always UNKNOWN
+	// (never safe to invent a new key or mark the remote write as definitively failed).
+	if hint.MutatingWrite && (errors.Is(err, apclient.ErrAmbiguousResponse) || isTransportOrContextErr(err)) {
 		out.Category = "unknown"
-		out.ErrorCode = "TRANSPORT_UNKNOWN"
+		if errors.Is(err, apclient.ErrAmbiguousResponse) {
+			out.ErrorCode = "AMBIGUOUS_RESPONSE_UNKNOWN"
+		} else {
+			out.ErrorCode = "TRANSPORT_UNKNOWN"
+		}
 		out.RetrySafe = false
 		attachRecoverHint(&out, hint)
 		return ExitUnknown, out
@@ -267,17 +287,28 @@ func isTransportOrContextErr(err error) bool {
 		strings.Contains(msg, "timeout")
 }
 
+func prependContextArgs(cmd, ctxArgs []string) []string {
+	if len(ctxArgs) == 0 || len(cmd) < 2 {
+		return cmd
+	}
+	out := make([]string, 0, len(cmd)+len(ctxArgs))
+	out = append(out, cmd[:2]...)
+	out = append(out, ctxArgs...)
+	out = append(out, cmd[2:]...)
+	return out
+}
+
 func attachRecoverHint(out *ErrorOutput, hint errorHint) {
 	out.NextAction = "inspect_by_key"
 	switch {
 	case hint.CreateKey != "":
-		out.NextCommand = []string{"apsbx", "recover", "--create-key", hint.CreateKey}
+		out.NextCommand = prependContextArgs([]string{"apsbx", "recover", "--create-key", hint.CreateKey}, hint.ContextArgs)
 	case hint.SandboxID != "" && hint.UploadKey != "":
-		out.NextCommand = []string{"apsbx", "recover", "--sandbox", hint.SandboxID, "--upload-key", hint.UploadKey}
+		out.NextCommand = prependContextArgs([]string{"apsbx", "recover", "--sandbox", hint.SandboxID, "--upload-key", hint.UploadKey}, hint.ContextArgs)
 	case hint.SandboxID != "" && hint.OpKey != "":
-		out.NextCommand = []string{"apsbx", "recover", "--sandbox", hint.SandboxID, "--exec-key", hint.OpKey}
+		out.NextCommand = prependContextArgs([]string{"apsbx", "recover", "--sandbox", hint.SandboxID, "--exec-key", hint.OpKey}, hint.ContextArgs)
 	case hint.SandboxID != "":
-		out.NextCommand = []string{"apsbx", "inspect", "--sandbox", hint.SandboxID}
+		out.NextCommand = prependContextArgs([]string{"apsbx", "inspect", "--sandbox", hint.SandboxID}, hint.ContextArgs)
 	}
 }
 

@@ -38,7 +38,7 @@ Keep `--inject-gateway` **OFF** during setup. Write a local LF `./setup.sh` and 
    - Keep downloads and caches in `/work/cache` and delete tarballs right after extracting (keep `$HOME` and `/tmp` well under 256 MiB). See [toolchains.md](toolchains.md) for examples.
    - On `gateway-only`, verify required binaries already exist (`command -v <agent>`); if missing, fail fast and report cleanly—never silently change network.
 2. **Wire Agent configuration** from `/work/inputs/<agent-config>` to where the chosen Agent reads it (e.g. `$HOME/.<agent>/` or an env var like `CODEX_HOME`).
-3. **Initialize a throwaway baseline git commit inside `/work/workspace`** so `git diff` accurately captures every modified and newly created file (since `apsbx upload` excludes host `.git/` by default):
+3. **Initialize a throwaway baseline git commit inside `/work/workspace` and record its SHA** (since `apsbx upload` excludes host `.git/` by default, and the in-sandbox Agent may itself run `git add` or `git commit`):
    ```sh
    set -eu
    cd /work/workspace
@@ -49,19 +49,25 @@ Keep `--inject-gateway` **OFF** during setup. Write a local LF `./setup.sh` and 
      git add -A
      git commit -q --allow-empty -m "sandbox-baseline"
    fi
+   mkdir -p /work/inputs
+   git rev-parse HEAD > /work/inputs/base-commit.sha
    ```
 4. **For any unverified Agent or version**: inspect `<agent> --help` and run a quick 10-second `"Reply with exactly: OK"` smoke exec before launching a long coding run to confirm non-interactive flags, writable state paths under read-only rootfs, and model/gateway protocol compatibility.
 
 ### Step 4 — Execute the Remote Agent (Unique Output Files Per Round)
 - Pass `--inject-gateway` for `gateway-only` and `internet-gateway` (omit for `internet`).
 - Pass explicit `--env PATH=...` and `/work/cache` env vars on every `exec` (never override `HOME`, `TMPDIR`, or `AP_*`).
-- Write all round outputs to fresh unique paths under `/work/outputs/` (`round-001.md`, `round-001.stderr.log`, `changes-001.patch`, `changed-files-001.txt`), capturing untracked new files cleanly:
+- Write all round outputs to fresh unique paths under `/work/outputs/` (`round-001.md`, `round-001.stderr.log`, `changes-001.patch`, `diff-stat-001.txt`, `changed-files-001.txt`). Always diff against the recorded baseline commit SHA (so work the Agent already staged or committed is **never** lost) and never mask git failures with `|| true`:
   ```sh
+  set -eu
   cd /work/workspace
-  git status --short > /work/outputs/changed-files-001.txt || true
-  git add -N . || true
-  git diff > /work/outputs/changes-001.patch || true
+  BASE_SHA="$(cat /work/inputs/base-commit.sha)"
+  git add -N .
+  git status --short > /work/outputs/changed-files-001.txt
+  git diff --stat "$BASE_SHA" > /work/outputs/diff-stat-001.txt
+  git diff --binary "$BASE_SHA" > /work/outputs/changes-001.patch
   ```
+- Before running `apsbx delete`, inspect the downloaded `diff-stat-001.txt` and `changes-001.patch` (confirm non-empty when edits were expected, and optionally check applicability with `git apply --check`). SHA-256 verification proves intact transport, not that a patch captured committed work.
 - Note on Gateway Tokens: AP's Gateway Token is scoped to the sandbox; omitting `--inject-gateway` on a later exec does not revoke an already-issued sandbox grant. If the AP Gateway restarts mid-sandbox and a model call returns `401`, stop and report to the user instead of auto-retrying blindly.
 
 ### Step 5 — Handle PSA `restricted` Inner-Sandbox Conflicts Transparently

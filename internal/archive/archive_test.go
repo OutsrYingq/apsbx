@@ -80,6 +80,45 @@ func TestPackDirSecretAndGitignoreExclusions(t *testing.T) {
 	if !gotInc[".env.local"] || gotInc[".env"] {
 		t.Fatalf("expected .env.local included and .env excluded, got %v", gotInc)
 	}
+
+	// P1-2: Parent directory --include MUST NEVER bypass explicit --exclude or default secret files inside it.
+	mustWrite("src/app.go", "package src\n")
+	mustWrite("src/.env", "TOP_SECRET=1\n")
+	mustWrite("src/credentials.pem", "PRIVATE_KEY")
+	mustWrite("docs/readme.md", "# docs\n")
+	mustWrite("build/.env", "BUILD_SECRET=1\n")
+
+	packedParentInc, err := PackDir(root, PackOptions{
+		Includes: []string{"src", "build"},
+		Excludes: []string{"src/.env"},
+	})
+	if err != nil {
+		t.Fatalf("PackDir parent include + exclude: %v", err)
+	}
+	defer os.Remove(packedParentInc.ArchivePath)
+	gotParent := listTarEntries(t, packedParentInc.ArchivePath)
+	if !gotParent["src/app.go"] || !gotParent["build/out.bin"] {
+		t.Fatalf("expected src/app.go and un-ignored build/out.bin included, got %v", gotParent)
+	}
+	for _, secret := range []string{"src/.env", "src/credentials.pem", "build/.env"} {
+		if gotParent[secret] {
+			t.Fatalf("parent --include leaked secret/excluded file %q! got=%v", secret, gotParent)
+		}
+	}
+
+	// --only restricts upload strictly to selected subtree while still blocking secrets and --exclude.
+	packedOnly, err := PackDir(root, PackOptions{
+		Only:     []string{"src"},
+		Excludes: []string{"src/app.go"},
+	})
+	if err != nil {
+		t.Fatalf("PackDir --only: %v", err)
+	}
+	defer os.Remove(packedOnly.ArchivePath)
+	gotOnly := listTarEntries(t, packedOnly.ArchivePath)
+	if gotOnly["main.go"] || gotOnly["docs/readme.md"] || gotOnly["src/.env"] || gotOnly["src/credentials.pem"] || gotOnly["src/app.go"] {
+		t.Fatalf("--only scope or exclude violated: got %v", gotOnly)
+	}
 }
 
 func TestValidateArchiveSymlinkGraph(t *testing.T) {
@@ -192,6 +231,113 @@ func TestVerifyAndExtractExportStrictChecks(t *testing.T) {
 	_, err = VerifyAndExtractExport(evilPath, evilManifest, ExtractOptions{OutDir: badOutDir})
 	if !errors.Is(err, apclient.ErrIntegrity) {
 		t.Fatalf("expected ErrIntegrity on path traversal, got %v", err)
+	}
+}
+
+func TestVerifyAndExtractExportRejectsExistingLocalSymlinkBoundary(t *testing.T) {
+	tmp := t.TempDir()
+	outside := filepath.Join(tmp, "outside")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	archivePath := filepath.Join(tmp, "export.tar.gz")
+	content := []byte("safe-payload\n")
+	sum := sha256.Sum256(content)
+	contentSHA := hex.EncodeToString(sum[:])
+	writeTestTarGz(t, archivePath, []tarSpec{
+		{name: "outputs", kind: tar.TypeDir, mode: 0o755},
+		{name: "outputs/report.txt", kind: tar.TypeReg, mode: 0o644, data: content},
+	})
+	manifest := apclient.SandboxExportManifest{
+		ManifestVersion:   "v1",
+		Complete:          true,
+		Source:            "sandbox",
+		SandboxID:         "sbx-1",
+		PodUID:            "pod-1",
+		UncompressedBytes: int64(len(content)),
+		EntryCount:        2,
+		Entries: []apclient.SandboxExportManifestEntry{
+			{Path: "outputs", Kind: "directory", Size: 0, Mode: "0755"},
+			{Path: "outputs/report.txt", Kind: "file", Size: int64(len(content)), Mode: "0644", SHA256: contentSHA},
+		},
+	}
+
+	outDir := filepath.Join(tmp, "out")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(outDir, "outputs")
+	if err := os.Symlink(outside, linkPath); err != nil {
+		t.Skipf("symlinks unavailable on this host without privileges: %v", err)
+	}
+
+	_, err := VerifyAndExtractExport(archivePath, manifest, ExtractOptions{OutDir: outDir, Overwrite: true})
+	if !errors.Is(err, apclient.ErrIntegrity) {
+		t.Fatalf("expected ErrIntegrity when local outDir contains symlink subdir, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(outside, "report.txt")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatal("export must never write through pre-existing local symlink outside outDir")
+	}
+}
+
+func TestExportDefaultUncompressedLimitMatchesAP512MiB(t *testing.T) {
+	if DefaultMaxExportUncompressedBytes != 512*1024*1024 {
+		t.Fatalf("expected DefaultMaxExportUncompressedBytes=512MiB to match AP contract, got %d", DefaultMaxExportUncompressedBytes)
+	}
+	// Verify a >256 MiB high-compression archive (260 MiB zeros -> ~260 KiB gzip) passes ArchiveOnly verification.
+	const bigSize int64 = 260 * 1024 * 1024
+	tmp := t.TempDir()
+	archivePath := filepath.Join(tmp, "big.tar.gz")
+	f, err := os.Create(archivePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw, _ := gzip.NewWriterLevel(f, gzip.BestSpeed)
+	tw := tar.NewWriter(gw)
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     "outputs/big.bin",
+		Typeflag: tar.TypeReg,
+		Mode:     0o644,
+		Size:     bigSize,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chunk := make([]byte, 1024*1024)
+	hasher := sha256.New()
+	for written := int64(0); written < bigSize; written += int64(len(chunk)) {
+		if _, err := tw.Write(chunk); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = hasher.Write(chunk)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	manifest := apclient.SandboxExportManifest{
+		ManifestVersion:   "v1",
+		Complete:          true,
+		Source:            "sandbox",
+		SandboxID:         "sbx-big",
+		PodUID:            "pod-big",
+		UncompressedBytes: bigSize,
+		EntryCount:        1,
+		Entries: []apclient.SandboxExportManifestEntry{
+			{Path: "outputs/big.bin", Kind: "file", Size: bigSize, Mode: "0644", SHA256: hex.EncodeToString(hasher.Sum(nil))},
+		},
+	}
+
+	res, err := VerifyAndExtractExport(archivePath, manifest, ExtractOptions{ArchiveOnly: true})
+	if err != nil {
+		t.Fatalf("expected 260 MiB high-compression export to pass 512 MiB bound, got %v", err)
+	}
+	if res.UncompressedBytes != bigSize {
+		t.Fatalf("unexpected uncompressed bytes: %d", res.UncompressedBytes)
 	}
 }
 

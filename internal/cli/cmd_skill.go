@@ -147,7 +147,7 @@ func (a *App) cmdSkillInstall(args []string) int {
 			unchanged = append(unchanged, rel)
 			continue
 		}
-		if err := writeBytesAtomic(dst, content, true); err != nil {
+		if err := writeBytesAtomic(dst, content, overwrite); err != nil {
 			return a.emitError("skill", err, errorHint{})
 		}
 		written = append(written, rel)

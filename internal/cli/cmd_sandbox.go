@@ -44,8 +44,8 @@ func (a *App) cmdCreate(ctx context.Context, cf CommonFlags, args []string) int 
 	}
 	template = strings.TrimSpace(template)
 	if template == "" {
-		if prof, pErr := a.resolveActiveProfile(cf); pErr == nil && prof != nil {
-			template = strings.TrimSpace(prof.DefaultTemplate)
+		if conn, cErr := a.resolveConnection(cf, false); cErr == nil {
+			template = strings.TrimSpace(conn.DefaultTemplate)
 		}
 	}
 	if template == "" {
@@ -134,7 +134,7 @@ func (a *App) cmdCreate(ctx context.Context, cf CommonFlags, args []string) int 
 			rec.LastErrorCode = apiErr.Code
 		}
 		_ = store.Put(rec)
-		return a.emitError("create", err, errorHint{CreateKey: createKey, MutatingWrite: true})
+		return a.emitError("create", err, errorHint{CreateKey: createKey, MutatingWrite: true, ContextArgs: cf.contextArgs()})
 	}
 
 	rec.SandboxID = sbx.ID
@@ -149,7 +149,7 @@ func (a *App) cmdCreate(ctx context.Context, cf CommonFlags, args []string) int 
 		a.progressf(cf.Quiet, "waiting for sandbox %s to become ready...", sbx.ID)
 		sbx, waitTimedOut, err = a.waitSandboxReady(ctx, client, sbx.ID, waitTimeout)
 		if err != nil {
-			return a.emitError("create", err, errorHint{SandboxID: sbx.ID, CreateKey: createKey})
+			return a.emitError("create", err, errorHint{SandboxID: sbx.ID, CreateKey: createKey, ContextArgs: cf.contextArgs()})
 		}
 		rec.LastStatus = sbx.State
 		if sbx.DeadlineAt != nil {
@@ -172,7 +172,7 @@ func (a *App) cmdCreate(ctx context.Context, cf CommonFlags, args []string) int 
 			SandboxID:   sbx.ID,
 			CreateKey:   createKey,
 			NextAction:  "inspect_sandbox",
-			NextCommand: []string{"apsbx", "inspect", "--sandbox", sbx.ID},
+			NextCommand: prependContextArgs([]string{"apsbx", "inspect", "--sandbox", sbx.ID}, cf.contextArgs()),
 		}
 		_ = writeJSON(a.Stdout, out)
 		return ExitGone
@@ -187,7 +187,7 @@ func (a *App) cmdCreate(ctx context.Context, cf CommonFlags, args []string) int 
 		"waitTimedOut": waitTimedOut,
 	}
 	if waitTimedOut {
-		resp["nextCommand"] = []string{"apsbx", "inspect", "--sandbox", sbx.ID}
+		resp["nextCommand"] = prependContextArgs([]string{"apsbx", "inspect", "--sandbox", sbx.ID}, cf.contextArgs())
 	}
 	return a.emitSuccess(resp)
 }
@@ -433,6 +433,9 @@ func validateLabelKV(k, v string) error {
 }
 
 func shouldInspectByKeyOnError(err error) bool {
+	if errors.Is(err, apclient.ErrAmbiguousResponse) {
+		return true
+	}
 	var apiErr *apclient.APIError
 	if errors.As(err, &apiErr) {
 		return apiErr.IsUnknown() || (apiErr.Status >= 502 && apiErr.Status <= 504)

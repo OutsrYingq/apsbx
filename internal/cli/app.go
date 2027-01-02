@@ -68,82 +68,208 @@ func (c *CommonFlags) bind(fs *flag.FlagSet) {
 
 func (a *App) defaultCommonFlags() CommonFlags {
 	return CommonFlags{
-		TokenEnv:      "AP_SANDBOX_TOKEN",
 		HTTPTimeout:   apclient.DefaultHTTPTimeout,
 		StreamTimeout: apclient.DefaultStreamTimeout,
 	}
 }
 
-func (a *App) resolveActiveProfile(cf CommonFlags) (*profile.Profile, error) {
+type resolvedConnection struct {
+	BaseURL         string
+	Token           string
+	CAFile          string
+	DefaultTemplate string
+	ProfileName     string
+}
+
+func normalizeBaseURLForCompare(raw string) string {
+	return strings.TrimRight(strings.TrimSpace(raw), "/")
+}
+
+func (a *App) resolveProfile(cf CommonFlags) (prof *profile.Profile, explicit bool, name string, err error) {
 	requested := strings.TrimSpace(cf.Profile)
 	if requested == "" {
 		requested = strings.TrimSpace(a.Getenv("AP_SANDBOX_PROFILE"))
 	}
+	explicit = requested != ""
+
 	store, err := a.openProfileStore(cf)
 	if err != nil {
-		if requested != "" {
-			return nil, err
+		if explicit {
+			return nil, true, requested, err
 		}
-		return nil, nil
+		return nil, false, "", nil
 	}
 	cfg, err := store.Load()
 	if err != nil {
-		if requested != "" || strings.TrimSpace(cf.ConfigFile) != "" || strings.TrimSpace(a.Getenv("AP_SANDBOX_CONFIG")) != "" {
-			return nil, err
+		if explicit || strings.TrimSpace(cf.ConfigFile) != "" || strings.TrimSpace(a.Getenv("AP_SANDBOX_CONFIG")) != "" {
+			return nil, explicit, requested, err
 		}
-		return nil, nil
+		return nil, false, "", nil
 	}
-	name := requested
+	name = requested
 	if name == "" {
 		name = cfg.DefaultProfile
 	}
 	if name == "" {
-		return nil, nil
+		return nil, false, "", nil
 	}
 	p, ok := cfg.Profiles[name]
 	if !ok {
-		if requested != "" {
-			return nil, fmt.Errorf("profile %q not found in %s", requested, store.Path())
+		if explicit {
+			return nil, true, requested, fmt.Errorf("profile %q not found in %s", requested, store.Path())
 		}
-		return nil, nil
+		return nil, false, "", nil
 	}
-	return &p, nil
+	return &p, explicit, name, nil
+}
+
+func (a *App) resolveConnection(cf CommonFlags, requireToken bool) (resolvedConnection, error) {
+	var rc resolvedConnection
+
+	prof, explicitProf, profName, err := a.resolveProfile(cf)
+	if err != nil {
+		return rc, err
+	}
+
+	explicitBaseURL := strings.TrimSpace(cf.BaseURL)
+	envBaseURL := strings.TrimSpace(a.Getenv("AP_BASE_URL"))
+	explicitTokenEnv := strings.TrimSpace(cf.TokenEnv)
+	explicitTokenFile := strings.TrimSpace(cf.TokenFile)
+	explicitCAFile := strings.TrimSpace(cf.CAFile)
+
+	if explicitTokenEnv != "" && explicitTokenFile != "" {
+		return rc, errors.New("cannot specify both --token-env and --token-file")
+	}
+
+	// Bind BaseURL and Profile as one cohesive connection identity so credentials never cross platforms.
+	useProf := false
+	switch {
+	case explicitBaseURL != "":
+		rc.BaseURL = explicitBaseURL
+		if prof != nil {
+			if normalizeBaseURLForCompare(explicitBaseURL) == normalizeBaseURLForCompare(prof.BaseURL) {
+				useProf = true
+			} else if explicitProf && explicitTokenEnv == "" && explicitTokenFile == "" {
+				return rc, fmt.Errorf("--base-url %q differs from profile %q (%q); pass explicit --token-env/--token-file or omit --profile to avoid sending credentials to the wrong platform", explicitBaseURL, profName, prof.BaseURL)
+			}
+		}
+	case explicitProf && prof != nil:
+		// Explicit --profile / AP_SANDBOX_PROFILE takes precedence over stale AP_BASE_URL env vars.
+		rc.BaseURL = strings.TrimSpace(prof.BaseURL)
+		useProf = true
+	case envBaseURL != "":
+		rc.BaseURL = envBaseURL
+		if prof != nil && normalizeBaseURLForCompare(envBaseURL) == normalizeBaseURLForCompare(prof.BaseURL) {
+			useProf = true
+		}
+	case prof != nil:
+		rc.BaseURL = strings.TrimSpace(prof.BaseURL)
+		useProf = true
+	}
+
+	if rc.BaseURL == "" {
+		return rc, errors.New("missing AP base URL: set AP_BASE_URL, pass --base-url, or configure a profile")
+	}
+	if useProf && prof != nil {
+		rc.ProfileName = profName
+		rc.DefaultTemplate = strings.TrimSpace(prof.DefaultTemplate)
+	}
+
+	// Resolve CA file bound to the chosen connection identity.
+	switch {
+	case explicitCAFile != "":
+		rc.CAFile = explicitCAFile
+	case useProf && explicitProf && strings.TrimSpace(prof.CAFile) != "":
+		rc.CAFile = strings.TrimSpace(prof.CAFile)
+	case strings.TrimSpace(a.Getenv("AP_CA_FILE")) != "":
+		rc.CAFile = strings.TrimSpace(a.Getenv("AP_CA_FILE"))
+	case useProf && prof != nil && strings.TrimSpace(prof.CAFile) != "":
+		rc.CAFile = strings.TrimSpace(prof.CAFile)
+	}
+
+	if requireToken {
+		tok, err := a.resolveBoundToken(explicitTokenEnv, explicitTokenFile, prof, useProf, explicitProf)
+		if err != nil {
+			return rc, err
+		}
+		rc.Token = tok
+	}
+
+	return rc, nil
+}
+
+func (a *App) resolveBoundToken(explicitTokenEnv, explicitTokenFile string, prof *profile.Profile, useProf, explicitProf bool) (string, error) {
+	readFile := func(path string) (string, error) {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return "", fmt.Errorf("read token file: %w", err)
+		}
+		tok := strings.TrimSpace(string(raw))
+		if tok == "" {
+			return "", errors.New("token file is empty")
+		}
+		return tok, nil
+	}
+
+	// 1. Explicit CLI flags always win, and --token-env is never silently shadowed by a profile/env TokenFile.
+	if explicitTokenFile != "" {
+		return readFile(explicitTokenFile)
+	}
+	if explicitTokenEnv != "" {
+		tok := strings.TrimSpace(a.Getenv(explicitTokenEnv))
+		if tok == "" {
+			return "", fmt.Errorf("missing sandbox token: environment variable %s is unset or empty", explicitTokenEnv)
+		}
+		return tok, nil
+	}
+
+	// 2. Explicit profile binds its own credential reference before ambient AP_SANDBOX_TOKEN* env vars.
+	if useProf && explicitProf && prof != nil {
+		if tf := strings.TrimSpace(prof.TokenFile); tf != "" {
+			return readFile(tf)
+		}
+		if te := strings.TrimSpace(prof.TokenEnv); te != "" {
+			tok := strings.TrimSpace(a.Getenv(te))
+			if tok == "" {
+				return "", fmt.Errorf("missing sandbox token for profile: environment variable %s is unset or empty", te)
+			}
+			return tok, nil
+		}
+	}
+
+	// 3. Ambient AP_SANDBOX_TOKEN_FILE, then matching implicit profile, then default AP_SANDBOX_TOKEN.
+	if envTF := strings.TrimSpace(a.Getenv("AP_SANDBOX_TOKEN_FILE")); envTF != "" {
+		return readFile(envTF)
+	}
+	if useProf && prof != nil {
+		if tf := strings.TrimSpace(prof.TokenFile); tf != "" {
+			return readFile(tf)
+		}
+		if te := strings.TrimSpace(prof.TokenEnv); te != "" {
+			tok := strings.TrimSpace(a.Getenv(te))
+			if tok == "" {
+				return "", fmt.Errorf("missing sandbox token: set %s or AP_SANDBOX_TOKEN_FILE", te)
+			}
+			return tok, nil
+		}
+	}
+	tok := strings.TrimSpace(a.Getenv("AP_SANDBOX_TOKEN"))
+	if tok == "" {
+		return "", errors.New("missing sandbox token: set AP_SANDBOX_TOKEN or AP_SANDBOX_TOKEN_FILE")
+	}
+	return tok, nil
 }
 
 func (a *App) resolveClientAndJournal(cf CommonFlags) (*apclient.Client, *journal.Store, error) {
-	prof, err := a.resolveActiveProfile(cf)
+	conn, err := a.resolveConnection(cf, true)
 	if err != nil {
 		return nil, nil, err
-	}
-
-	baseURL := strings.TrimSpace(cf.BaseURL)
-	if baseURL == "" {
-		baseURL = strings.TrimSpace(a.Getenv("AP_BASE_URL"))
-	}
-	if baseURL == "" && prof != nil {
-		baseURL = strings.TrimSpace(prof.BaseURL)
-	}
-	if baseURL == "" {
-		return nil, nil, errors.New("missing AP base URL: set AP_BASE_URL, pass --base-url, or configure a profile")
-	}
-
-	token, err := a.resolveToken(cf, prof)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	caFile := strings.TrimSpace(cf.CAFile)
-	if caFile == "" {
-		caFile = strings.TrimSpace(a.Getenv("AP_CA_FILE"))
-	}
-	if caFile == "" && prof != nil {
-		caFile = strings.TrimSpace(prof.CAFile)
 	}
 
 	client, err := apclient.New(apclient.Config{
-		BaseURL:       baseURL,
-		Token:         token,
-		CAFile:        caFile,
+		BaseURL:       conn.BaseURL,
+		Token:         conn.Token,
+		CAFile:        conn.CAFile,
 		HTTPTimeout:   cf.HTTPTimeout,
 		StreamTimeout: cf.StreamTimeout,
 		UserAgent:     "apsbx/" + Version,
@@ -160,41 +286,33 @@ func (a *App) resolveClientAndJournal(cf CommonFlags) (*apclient.Client, *journa
 	if err != nil {
 		return nil, nil, err
 	}
-	return client, store.WithCallerScope(journal.CallerScopeFromToken(token)), nil
+	return client, store.WithCallerScope(journal.CallerScopeFromToken(conn.Token)), nil
 }
 
-func (a *App) resolveToken(cf CommonFlags, prof *profile.Profile) (string, error) {
-	tokenFile := strings.TrimSpace(cf.TokenFile)
-	if tokenFile == "" {
-		tokenFile = strings.TrimSpace(a.Getenv("AP_SANDBOX_TOKEN_FILE"))
+func (c CommonFlags) contextArgs() []string {
+	var out []string
+	if v := strings.TrimSpace(c.Profile); v != "" {
+		out = append(out, "--profile", v)
 	}
-	if tokenFile == "" && prof != nil && strings.TrimSpace(prof.TokenFile) != "" {
-		tokenFile = strings.TrimSpace(prof.TokenFile)
+	if v := strings.TrimSpace(c.ConfigFile); v != "" {
+		out = append(out, "--config", v)
 	}
-	if tokenFile != "" {
-		raw, err := os.ReadFile(tokenFile)
-		if err != nil {
-			return "", fmt.Errorf("read token file: %w", err)
-		}
-		tok := strings.TrimSpace(string(raw))
-		if tok == "" {
-			return "", errors.New("token file is empty")
-		}
-		return tok, nil
+	if v := strings.TrimSpace(c.BaseURL); v != "" {
+		out = append(out, "--base-url", v)
 	}
-
-	envName := strings.TrimSpace(cf.TokenEnv)
-	if (envName == "" || envName == "AP_SANDBOX_TOKEN") && prof != nil && strings.TrimSpace(prof.TokenEnv) != "" {
-		envName = strings.TrimSpace(prof.TokenEnv)
+	if v := strings.TrimSpace(c.TokenEnv); v != "" {
+		out = append(out, "--token-env", v)
 	}
-	if envName == "" {
-		envName = "AP_SANDBOX_TOKEN"
+	if v := strings.TrimSpace(c.TokenFile); v != "" {
+		out = append(out, "--token-file", v)
 	}
-	tok := strings.TrimSpace(a.Getenv(envName))
-	if tok == "" {
-		return "", fmt.Errorf("missing sandbox token: set %s or AP_SANDBOX_TOKEN_FILE", envName)
+	if v := strings.TrimSpace(c.CAFile); v != "" {
+		out = append(out, "--ca-file", v)
 	}
-	return tok, nil
+	if v := strings.TrimSpace(c.StateDir); v != "" {
+		out = append(out, "--state-dir", v)
+	}
+	return out
 }
 
 // Run executes the CLI command and returns a deterministic process exit code.

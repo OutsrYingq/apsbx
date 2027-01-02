@@ -297,9 +297,26 @@ func TestParallelMultiAgentCLIJournalIsolation(t *testing.T) {
 	}
 	wg.Wait()
 
-	code, out, _ := runCLI(t, map[string]string{"AP_BASE_URL": srv.URL, "AP_SANDBOX_STATE_DIR": stateDir}, "recover", "--list")
+	// Without token, default recover --list fails closed (never silently widens to all local callers).
+	code, _, _ := runCLI(t, map[string]string{"AP_BASE_URL": srv.URL, "AP_SANDBOX_STATE_DIR": stateDir}, "recover", "--list")
+	if code != ExitInvalidArg {
+		t.Fatalf("expected ExitInvalidArg when token is missing without --all-callers, got %d", code)
+	}
+
+	// With matching token, recover --list returns the 8 records for this caller.
+	code, out, _ := runCLI(t, map[string]string{
+		"AP_BASE_URL":          srv.URL,
+		"AP_SANDBOX_TOKEN":     "tok-parallel",
+		"AP_SANDBOX_STATE_DIR": stateDir,
+	}, "recover", "--list")
 	if code != ExitOK || out["count"].(float64) != 8 {
 		t.Fatalf("expected 8 isolated parallel journal records, got code=%d out=%v", code, out)
+	}
+
+	// Explicit --all-callers allows offline inspection without token.
+	code, out, _ = runCLI(t, map[string]string{"AP_BASE_URL": srv.URL, "AP_SANDBOX_STATE_DIR": stateDir}, "recover", "--list", "--all-callers")
+	if code != ExitOK || out["count"].(float64) != 8 || out["allCallers"] != true {
+		t.Fatalf("expected 8 records with --all-callers, got code=%d out=%v", code, out)
 	}
 }
 
@@ -496,5 +513,186 @@ func TestConcurrentCreateSingleJournalRecordCallerIsolationAndSandboxFilter(t *t
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestProfileCredentialBindingPreventsCrossPlatformTokenLeak(t *testing.T) {
+	var mu sync.Mutex
+	stagingGotAuth := ""
+	prodGotAuth := ""
+
+	newSrv := func(callerID string, recordAuth *string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			*recordAuth = r.Header.Get("Authorization")
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(apclient.SandboxCapabilities{
+				ContractVersion: "v1",
+				CallerID:        callerID,
+				AllowedNetworks: []string{"none"},
+			})
+		}))
+	}
+
+	stagingSrv := newSrv("caller-staging", &stagingGotAuth)
+	defer stagingSrv.Close()
+	prodSrv := newSrv("caller-prod", &prodGotAuth)
+	defer prodSrv.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "profiles.json")
+	prodTokFile := filepath.Join(t.TempDir(), "prod.token")
+	_ = os.WriteFile(prodTokFile, []byte("tok_prod_secret\n"), 0o600)
+
+	runCLI(t, map[string]string{"AP_SANDBOX_CONFIG": cfgPath},
+		"profile", "set", "--name", "staging", "--base-url", stagingSrv.URL, "--token-env", "STAGING_TOK", "--default")
+	runCLI(t, map[string]string{"AP_SANDBOX_CONFIG": cfgPath},
+		"profile", "set", "--name", "prod", "--base-url", prodSrv.URL, "--token-file", prodTokFile)
+
+	// 1. Stale AP_BASE_URL=staging MUST NOT hijack `--profile prod` and leak prod token to staging!
+	code, out, _ := runCLI(t, map[string]string{
+		"AP_SANDBOX_CONFIG": cfgPath,
+		"AP_BASE_URL":       stagingSrv.URL,
+		"STAGING_TOK":       "tok_staging_secret",
+	}, "doctor", "--profile", "prod")
+	if code != ExitOK || out["baseUrl"] != prodSrv.URL {
+		t.Fatalf("expected --profile prod to target prodSrv, got code=%d out=%v", code, out)
+	}
+	if stagingGotAuth != "" || prodGotAuth != "Bearer tok_prod_secret" {
+		t.Fatalf("credential leak! stagingGotAuth=%q prodGotAuth=%q", stagingGotAuth, prodGotAuth)
+	}
+
+	// 2. Explicit `--profile prod --base-url <staging>` without explicit token MUST fail closed before any HTTP request.
+	stagingGotAuth, prodGotAuth = "", ""
+	code, _, _ = runCLI(t, map[string]string{
+		"AP_SANDBOX_CONFIG": cfgPath,
+	}, "doctor", "--profile", "prod", "--base-url", stagingSrv.URL)
+	if code != ExitInvalidArg || stagingGotAuth != "" || prodGotAuth != "" {
+		t.Fatalf("expected fail-closed ExitInvalidArg and zero HTTP calls, got code=%d staging=%q prod=%q", code, stagingGotAuth, prodGotAuth)
+	}
+
+	// 3. Explicit `--token-env OVERRIDE_TOK` MUST NOT be shadowed by profile's tokenFile.
+	code, _, _ = runCLI(t, map[string]string{
+		"AP_SANDBOX_CONFIG": cfgPath,
+		"OVERRIDE_TOK":      "tok_override_explicit",
+	}, "doctor", "--profile", "prod", "--token-env", "OVERRIDE_TOK")
+	if code != ExitOK || prodGotAuth != "Bearer tok_override_explicit" {
+		t.Fatalf("expected explicit --token-env to override profile tokenFile, got code=%d prodGotAuth=%q", code, prodGotAuth)
+	}
+}
+
+func TestDownloadTimeoutIsNotWriteFencedAndRunningLogsSnapshotSucceeds(t *testing.T) {
+	sbxID := "77777777-7777-4777-8777-777777777777"
+	logChunk := []byte("running-line-1\n")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sandboxes/"+sbxID+"/files":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code":    "SANDBOX_OPERATION_UNKNOWN",
+					"message": "file download timed out; discard partial data and retry the download",
+					"status":  504,
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sandboxes/"+sbxID:
+			dl := "2027-01-02T16:00:00Z"
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(apclient.SandboxView{ID: sbxID, State: "ready", DeadlineAt: &dl})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sandboxes/"+sbxID+"/execs/ex-run/logs":
+			var off int64
+			_, _ = fmt.Sscan(r.URL.Query().Get("offset"), &off)
+			var data []byte
+			if off == 0 {
+				data = logChunk
+			}
+			next := off + int64(len(data))
+			sum := sha256.Sum256(data)
+			w.Header().Set("X-AP-Stream", "stdout")
+			w.Header().Set("X-AP-Offset", fmt.Sprintf("%d", off))
+			w.Header().Set("X-AP-Next-Offset", fmt.Sprintf("%d", next))
+			w.Header().Set("X-AP-Total-Bytes", fmt.Sprintf("%d", len(logChunk)))
+			w.Header().Set("X-AP-Emitted-Bytes", fmt.Sprintf("%d", len(logChunk)))
+			w.Header().Set("X-AP-Truncated", "false")
+			w.Header().Set("X-AP-EOF", "false") // Still running!
+			w.Header().Set("X-AP-Slice-SHA256", hex.EncodeToString(sum[:]))
+			w.Header().Set("X-AP-Source", "sandbox")
+			_, _ = w.Write(data)
+		}
+	}))
+	defer srv.Close()
+
+	env := map[string]string{"AP_BASE_URL": srv.URL, "AP_SANDBOX_TOKEN": "tok-read"}
+
+	// P2-4: Download 504 SANDBOX_OPERATION_UNKNOWN -> retryable read failure, NOT writeFenced, NOT inspect_by_key.
+	dlOut := filepath.Join(t.TempDir(), "report.txt")
+	code, out, _ := runCLI(t, env, "download", "--sandbox", sbxID, "--remote", "outputs/report.txt", "--out", dlOut)
+	if code != ExitIntegrityIO || out["retrySafe"] != true || out["sandboxPreserved"] != true || out["nextAction"] != "retry_read_without_deleting_sandbox" {
+		t.Fatalf("unexpected download 504 classification: code=%d out=%v", code, out)
+	}
+	if out["writeFenced"] == true {
+		t.Fatalf("download timeout must NEVER set writeFenced=true: %v", out)
+	}
+
+	// P2-3: Running exec logs --out (nextOffset == curOffset && !EOF) saves snapshot cleanly without ErrIntegrity.
+	logOut := filepath.Join(t.TempDir(), "running.log")
+	code, out, _ = runCLI(t, env, "logs", "--sandbox", sbxID, "--exec", "ex-run", "--out", logOut)
+	if code != ExitOK || out["eof"] != false || out["partial"] != true || out["moreAvailable"] != true {
+		t.Fatalf("expected clean partial snapshot on running exec logs --out, got code=%d out=%v", code, out)
+	}
+	got, err := os.ReadFile(logOut)
+	if err != nil || string(got) != string(logChunk) {
+		t.Fatalf("expected saved log snapshot %q, got %q err=%v", string(logChunk), string(got), err)
+	}
+}
+
+func TestMalformed202ReceiptEntersUnknownRecoveryAndPreservesProfileContext(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes" {
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"id":"88888888-truncated`)) // Corrupt 202 body!
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": map[string]any{"code": "SANDBOX_NOT_FOUND", "message": "not yet visible", "status": 404},
+		})
+	}))
+	defer srv.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "profiles.json")
+	stateDir := t.TempDir()
+	runCLI(t, map[string]string{"AP_SANDBOX_CONFIG": cfgPath},
+		"profile", "set", "--name", "prod", "--base-url", srv.URL, "--token-env", "PROD_TOK")
+
+	code, out, _ := runCLI(t, map[string]string{
+		"AP_SANDBOX_CONFIG":    cfgPath,
+		"AP_SANDBOX_STATE_DIR": stateDir,
+		"PROD_TOK":             "tok-prod",
+	}, "create", "--profile", "prod", "--template", "linux-dev", "--network", "none", "--key", "cr_corrupt_202")
+
+	if code != ExitUnknown || out["category"] != "unknown" || out["errorCode"] != "AMBIGUOUS_RESPONSE_UNKNOWN" || out["retrySafe"] != false {
+		t.Fatalf("expected ExitUnknown AMBIGUOUS_RESPONSE_UNKNOWN on corrupt 202 body, got code=%d out=%v", code, out)
+	}
+	nextCmd := fmt.Sprintf("%v", out["nextCommand"])
+	if !strings.Contains(nextCmd, "--profile prod") || !strings.Contains(nextCmd, "--create-key cr_corrupt_202") {
+		t.Fatalf("expected nextCommand to preserve --profile prod and createKey, got %v", out["nextCommand"])
+	}
+
+	// Verify journal recorded lastStatus=unknown (NOT failed).
+	code, jOut, _ := runCLI(t, map[string]string{
+		"AP_SANDBOX_CONFIG":    cfgPath,
+		"AP_SANDBOX_STATE_DIR": stateDir,
+		"PROD_TOK":             "tok-prod",
+	}, "recover", "--profile", "prod", "--list")
+	if code != ExitOK || jOut["count"].(float64) != 1 {
+		t.Fatalf("expected 1 journal record, got code=%d out=%v", code, jOut)
+	}
+	rec := jOut["records"].([]any)[0].(map[string]any)
+	if rec["lastStatus"] != "unknown" {
+		t.Fatalf("expected journal lastStatus=unknown on corrupt 202, got %v", rec)
 	}
 }

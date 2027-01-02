@@ -25,9 +25,11 @@ codex exec --json --skip-git-repo-check \
   > /work/outputs/round-001.jsonl \
   2> /work/outputs/round-001.stderr.log
 
-git status --short > /work/outputs/changed-files-001.txt || true
-git add -N . || true
-git diff > /work/outputs/changes-001.patch || true
+BASE_SHA="$(cat /work/inputs/base-commit.sha)"
+git add -N .
+git status --short > /work/outputs/changed-files-001.txt
+git diff --stat "$BASE_SHA" > /work/outputs/diff-stat-001.txt
+git diff --binary "$BASE_SHA" > /work/outputs/changes-001.patch
 ```
 
 ## Multi-Round Resume (Explicit `thread_id`)

@@ -28,7 +28,8 @@ Before proposing a plan, run zero-side-effect read-only checks (~2 seconds):
    - Detect language/runtime versions (`go.mod`, `package.json`, `pyproject.toml`, `Cargo.toml`, etc.) and whether offline dependencies exist (`vendor/`, wheelhouse, lockfiles).
    - Run `apsbx upload --src . --dry-run` to preview upload size, excluded secrets/caches, and catch any escaping symlinks early.
 2. **Live platform facts**:
-   - Run `apsbx doctor` → read `capabilities.allowedNetworks`, `capabilities.modelCapabilityEnabled`, `quotas` (`callerMaxActive`, `callerMaxQueued`), `gateway` limits (`maxConcurrent`, `maxRequests`, `models`), `limits.ttlSeconds.max`, `limits.execTimeoutSeconds.max`, `limits.idleTimeoutSeconds`.
+   - Run `apsbx doctor` → read `capabilities.allowedNetworks`, `capabilities.modelCapabilityEnabled`, `quotas` (`callerMaxActive`, `callerMaxQueued`, `globalMaxActive`, `globalMaxQueued`), `limits.ttlSeconds.max`, `limits.execTimeoutSeconds.max`, `limits.idleTimeoutSeconds`.
+   - **Important**: `apsbx doctor` does **not** return per-caller `gateway` model allowlists, `maxConcurrent`, or `maxRequests` (those are admin-side Caller policy fields). Never guess them—ask the user or verify with a short smoke exec when needed.
    - Run `apsbx templates` → read every template actually registered on this AP instance (`name`, `defaultWorkdir`, `defaultNetwork`, `defaultEnv`).
    - If `doctor` fails with missing env/auth/TLS errors, switch immediately to [references/setup.md](references/setup.md).
 

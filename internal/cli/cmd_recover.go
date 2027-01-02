@@ -9,14 +9,16 @@ import (
 
 func (a *App) cmdRecover(ctx context.Context, cf CommonFlags, args []string) int {
 	var (
-		listLocal bool
-		sandboxID string
-		createKey string
-		uploadKey string
-		execKey   string
+		listLocal  bool
+		allCallers bool
+		sandboxID  string
+		createKey  string
+		uploadKey  string
+		execKey    string
 	)
 	fs := a.newSubFlagSet("recover", &cf)
-	fs.BoolVar(&listLocal, "list", false, "List local recovery journal entries for current AP_BASE_URL scope")
+	fs.BoolVar(&listLocal, "list", false, "List local recovery journal entries for current AP_BASE_URL + caller scope")
+	fs.BoolVar(&allCallers, "all-callers", false, "With --list, scan all local caller scopes for the target baseUrl (offline inspection / key rotation)")
 	fs.StringVar(&sandboxID, "sandbox", "", "Sandbox ID (required with --upload-key/--exec-key; optional filter with --list)")
 	fs.StringVar(&createKey, "create-key", "", "Read-only lookup by create Idempotency-Key")
 	fs.StringVar(&uploadKey, "upload-key", "", "Read-only lookup by upload Idempotency-Key")
@@ -42,11 +44,19 @@ func (a *App) cmdRecover(ctx context.Context, cf CommonFlags, args []string) int
 	if modes != 1 {
 		return a.emitUsageError("recover", "specify exactly one of --list, --create-key, --upload-key, or --exec-key")
 	}
+	if allCallers && !listLocal {
+		return a.emitUsageError("recover", "--all-callers can only be used with --list")
+	}
 
 	if listLocal {
-		prof, profErr := a.resolveActiveProfile(cf)
-		if profErr != nil {
-			return a.emitUsageError("recover", profErr.Error())
+		// By default require a resolvable caller token so unreadable/missing credentials NEVER
+		// silently widen recovery listing to all local callers. Require explicit --all-callers for offline broad inspection.
+		conn, connErr := a.resolveConnection(cf, !allCallers)
+		if connErr != nil {
+			if !allCallers {
+				return a.emitUsageError("recover", connErr.Error()+" (or pass --all-callers to inspect all local caller scopes offline)")
+			}
+			return a.emitUsageError("recover", connErr.Error())
 		}
 		stateDir := strings.TrimSpace(cf.StateDir)
 		if stateDir == "" {
@@ -54,22 +64,15 @@ func (a *App) cmdRecover(ctx context.Context, cf CommonFlags, args []string) int
 		}
 		store, err := journal.Open(stateDir)
 		if err != nil {
-			return a.emitError("recover", err, errorHint{})
-		}
-		baseURL := strings.TrimSpace(cf.BaseURL)
-		if baseURL == "" {
-			baseURL = strings.TrimSpace(a.Getenv("AP_BASE_URL"))
-		}
-		if baseURL == "" && prof != nil {
-			baseURL = strings.TrimSpace(prof.BaseURL)
+			return a.emitError("recover", err, errorHint{ContextArgs: cf.contextArgs()})
 		}
 		callerScope := ""
-		if tok, tokErr := a.resolveToken(cf, prof); tokErr == nil {
-			callerScope = journal.CallerScopeFromToken(tok)
+		if !allCallers {
+			callerScope = journal.CallerScopeFromToken(conn.Token)
 		}
-		records, err := store.List(baseURL, callerScope)
+		records, err := store.List(conn.BaseURL, callerScope)
 		if err != nil {
-			return a.emitError("recover", err, errorHint{})
+			return a.emitError("recover", err, errorHint{ContextArgs: cf.contextArgs()})
 		}
 		sandboxID = strings.TrimSpace(sandboxID)
 		if sandboxID != "" {
@@ -88,7 +91,8 @@ func (a *App) cmdRecover(ctx context.Context, cf CommonFlags, args []string) int
 			"ok":         true,
 			"op":         "recover",
 			"journalDir": store.RootDir(),
-			"baseUrl":    strings.TrimRight(baseURL, "/"),
+			"baseUrl":    strings.TrimRight(conn.BaseURL, "/"),
+			"allCallers": allCallers,
 			"records":    records,
 			"count":      len(records),
 		}
@@ -186,7 +190,7 @@ func (a *App) cmdRecover(ctx context.Context, cf CommonFlags, args []string) int
 			"exec": view,
 		}
 		if !view.IsTerminal() && view.Status != "unknown" {
-			out["nextCommand"] = []string{"apsbx", "wait", "--sandbox", sandboxID, "--exec", view.ExecID}
+			out["nextCommand"] = prependContextArgs([]string{"apsbx", "wait", "--sandbox", sandboxID, "--exec", view.ExecID}, cf.contextArgs())
 		}
 		return a.emitSuccess(out)
 	}

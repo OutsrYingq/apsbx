@@ -25,9 +25,9 @@ Help the user choose cleanly along three independent axes:
 | **`none`** | No (DNS & all egress blocked) | No | **NEVER** | Strictly air-gapped non-Agent execution only (e.g. independent verification of patches with `vendor/` / offline caches). |
 
 ### Axis C — Task Topology (Single Serial vs Multi-Session vs Multi-Sandbox / Multi-Agent)
-Do not assume every task is one sandbox running one linear turn. When a goal involves multiple review lenses, competing candidate patches, multiple Agents/sessions inside one sandbox, or multiple sandboxes each running a different Agent/model/network, load [parallel-and-multi-agent.md](parallel-and-multi-agent.md) and recommend the cleanest fit against `doctor` quotas (`callerMaxActive`, `gateway.maxConcurrent`):
-- **Single Sandbox, Serial Multi-Round**: default for dependent loops (`implement -> review -> fix`), multiple Agents taking turns on one workspace, or when `gateway.maxConcurrent == 1`.
-- **Single Sandbox, Multi-Session in One Exec (Plan A)**: multiple concurrent **read-only** sessions (same Agent or multiple different Agents) on one snapshot when setup cost is high and `gateway.maxConcurrent >= N` (shared resources, no concurrent code writes).
+Do not assume every task is one sandbox running one linear turn. When a goal involves multiple review lenses, competing candidate patches, multiple Agents/sessions inside one sandbox, or multiple sandboxes each running a different Agent/model/network, load [parallel-and-multi-agent.md](parallel-and-multi-agent.md) and recommend the cleanest fit against `doctor` quotas (`callerMaxActive`, `callerMaxQueued`) and the user's known gateway concurrency (`maxConcurrent` is **not** returned by `doctor`—confirm when unknown):
+- **Single Sandbox, Serial Multi-Round**: default for dependent loops (`implement -> review -> fix`), multiple Agents taking turns on one workspace, or when gateway concurrency is unknown or `1`.
+- **Single Sandbox, Multi-Session in One Exec (Plan A)**: multiple concurrent **read-only** sessions (same Agent or multiple different Agents) on one snapshot when setup cost is high and caller gateway concurrency allows `>= N` (shared resources, no concurrent code writes).
 - **Multiple Independent Sandboxes (Plan B)**: competing code edits, heterogeneous multi-Agent sandboxes (different Agent/model/template per sandbox), cross-network pipelines (`gateway-only` → `none`), or uneven runtimes (harvest & delete fast sandboxes immediately before 300s idle expiry).
 
 ## 2. Template & Tooling Freedom
@@ -50,7 +50,7 @@ Always check `apsbx templates` first—**never assume only a fixed set of images
 | "Do a big multi-file refactor with default 5-minute timeout." | Default `execTimeoutSeconds` is 300s; long Agent runs will time out. | Recommend setting realistic `--ttl` (e.g. 3600s) and `--timeout` (e.g. 1200–1800s) within `capabilities.limits`. |
 | "Apply the sandbox Agent's changes directly onto my local repo." | Remote outputs are untrusted data (`source: "sandbox"`). | Recommend exporting `changes.patch` and reports to `./sandbox-outputs/` first, optionally re-verifying in a clean sandbox, and applying locally only after review. |
 | "Have multiple Agents edit the repo in parallel inside the same sandbox." | Same UID/workspace concurrent writes collide and corrupt diffs. | Recommend **Plan B** (one independent sandbox per Agent producing separate patches) or **Single-Sandbox Serial** (Agents take turns across separate Execs). |
-| "Run two concurrent LLM sessions in one sandbox when `gateway.maxConcurrent == 1`." | Overlapping model calls will hit `429` on the shared instance grant. | Recommend running them as two serial Execs in the same sandbox (no extra pod cost), or two independent sandboxes (explain cumulative spend). |
+| "Run two concurrent LLM sessions in one sandbox when caller gateway `maxConcurrent == 1` (or is unknown)." | Overlapping model calls will hit `429` on a shared `maxConcurrent == 1` instance grant. | Ask the user about their gateway concurrency or smoke-test first; default to two serial Execs in the same sandbox (zero 429 contention, no extra pod), or two independent sandboxes (explain cumulative spend). |
 
 ## 4. Proposal Template (Keep It Short and Human)
 

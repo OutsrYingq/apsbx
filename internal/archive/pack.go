@@ -27,6 +27,7 @@ const (
 type PackOptions struct {
 	DisableDefaultExcludes bool
 	DisableGitignore       bool
+	Only                   []string
 	Includes               []string
 	Excludes               []string
 	DryRun                 bool
@@ -78,7 +79,7 @@ func PackDir(srcDir string, opts PackOptions) (PackResult, error) {
 		maxUncomp = DefaultMaxUploadUncompressedBytes
 	}
 
-	matcher := NewMatcher(opts.DisableDefaultExcludes, opts.DisableGitignore, opts.Includes, opts.Excludes)
+	matcher := NewMatcher(opts.DisableDefaultExcludes, opts.DisableGitignore, opts.Only, opts.Includes, opts.Excludes)
 	excludedCounts := map[string]int{}
 	var excludedSamples []string
 	var items []packedItem
@@ -87,7 +88,9 @@ func PackDir(srcDir string, opts PackOptions) (PackResult, error) {
 
 	var walk func(absDir, relDir string) error
 	walk = func(absDir, relDir string) error {
-		matcher.LoadGitignore(absDir, relDir)
+		if err := matcher.LoadGitignore(absDir, relDir); err != nil {
+			return err
+		}
 		dirEntries, err := os.ReadDir(absDir)
 		if err != nil {
 			return fmt.Errorf("read directory %q: %w", relDir, err)

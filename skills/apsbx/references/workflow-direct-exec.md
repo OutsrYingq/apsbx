@@ -23,13 +23,13 @@ See [toolchains.md](toolchains.md) for zero-sudo user-space install patterns und
 - On `none`, never silently switch to `internet` if a tool or dependency is missing—report clearly and offer alternatives.
 
 ## Step 4 — Run Commands & Capture Full Reports in `/work/outputs/`
-Always pass explicit `--env PATH=...` and cache env vars on every `exec`:
+Always pass explicit `--env PATH=...` and cache env vars on every `exec`, and use non-login `sh -c` (never `sh -lc`, since login shells may read `/etc/profile` and overwrite your explicit `PATH`):
 ```bash
 apsbx exec --sandbox <id> --cwd /work/workspace \
   --env PATH=/work/bin:/work/tools/go/bin:/usr/local/bin:/usr/bin:/bin \
   --env GOCACHE=/work/cache/go-build \
   --env GOPATH=/work/cache/go \
-  --wait -- sh -lc 'go test -v ./... > /work/outputs/round-1.txt 2>&1'
+  --wait -- sh -c 'go test -v ./... > /work/outputs/round-1.txt 2>&1'
 ```
 Interpret the returned JSON accurately:
 - `waitTimedOut: true` → still running remotely; continue with `apsbx wait --sandbox <id> --exec <execId>`.
@@ -44,7 +44,7 @@ apsbx exec --sandbox <id> --cwd /work/workspace \
   --env PATH=/work/bin:/work/tools/go/bin:/usr/local/bin:/usr/bin:/bin \
   --env GOCACHE=/work/cache/go-build \
   --env GOPATH=/work/cache/go \
-  --wait -- sh -lc 'git apply /work/inputs/candidate.patch && go test ./... > /work/outputs/round-2.txt 2>&1'
+  --wait -- sh -c 'git apply /work/inputs/candidate.patch && go test ./... > /work/outputs/round-2.txt 2>&1'
 ```
 
 ## Step 6 — Verify Local Download Before Deleting

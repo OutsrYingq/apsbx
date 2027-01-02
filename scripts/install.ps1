@@ -2,7 +2,8 @@ param(
   [string]$Repo = "OutsrYingq/apsbx",
   [string]$Version = "latest",
   [string]$InstallDir = (Join-Path $HOME ".local\bin"),
-  [string]$SkillTarget = "agents"
+  [string]$SkillTarget = "agents",
+  [switch]$OverwriteSkill
 )
 
 $ErrorActionPreference = "Stop"
@@ -40,7 +41,14 @@ try {
   Write-Host "Installed apsbx to $dst"
 
   if ($SkillTarget -ne "none") {
-    & $dst skill install --target $SkillTarget --overwrite
+    $skillArgs = @("skill", "install", "--target", $SkillTarget)
+    if ($OverwriteSkill) {
+      $skillArgs += "--overwrite"
+    }
+    & $dst @skillArgs
+    if ($LASTEXITCODE -ne 0) {
+      Write-Warning "apsbx binary was installed, but existing customized Skill files were preserved. Run '$dst skill status --target $SkillTarget' or re-run with -OverwriteSkill to replace them."
+    }
   }
 } finally {
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue

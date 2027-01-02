@@ -37,10 +37,12 @@ apsbx upload --src . --dry-run
 apsbx upload --sandbox $sbx --src . --dest /work/workspace
 
 # 4. 零 sudo 安装 Go 到 /work/tools（下载包落 /work/cache/dl 后立刻删除）
-apsbx exec --sandbox $sbx --cwd /work --timeout 300 --wait -- sh -lc '
+apsbx exec --sandbox $sbx --cwd /work --timeout 300 --wait -- sh -c '
   set -eu
   mkdir -p /work/tools /work/cache/dl /work/cache/go-build /work/cache/go
+  GO_SHA256="68097bd680839cbc9d464a0edce4f7c333975e27a90246890e9f1078c7e702ad"
   curl -fsSL "https://go.dev/dl/go1.24.2.linux-amd64.tar.gz" -o /work/cache/dl/go.tgz
+  echo "${GO_SHA256}  /work/cache/dl/go.tgz" | sha256sum -c -
   tar -C /work/tools -xzf /work/cache/dl/go.tgz
   rm -f /work/cache/dl/go.tgz
   /work/tools/go/bin/go version
@@ -51,7 +53,7 @@ apsbx exec --sandbox $sbx --cwd /work/workspace `
   --env PATH=/work/tools/go/bin:/usr/local/bin:/usr/bin:/bin `
   --env GOCACHE=/work/cache/go-build `
   --env GOPATH=/work/cache/go `
-  --wait -- sh -lc 'go test -v ./... > /work/outputs/round-1.txt 2>&1'
+  --wait -- sh -c 'go test -v ./... > /work/outputs/round-1.txt 2>&1'
 
 # 6. 若失败，在 5 分钟闲置窗内传补丁原地复测（不重建沙箱）
 apsbx upload --sandbox $sbx --file ./candidate.patch --dest /work/inputs/candidate.patch
@@ -59,7 +61,7 @@ apsbx exec --sandbox $sbx --cwd /work/workspace `
   --env PATH=/work/tools/go/bin:/usr/local/bin:/usr/bin:/bin `
   --env GOCACHE=/work/cache/go-build `
   --env GOPATH=/work/cache/go `
-  --wait -- sh -lc 'git apply /work/inputs/candidate.patch && go test ./... > /work/outputs/round-2.txt 2>&1'
+  --wait -- sh -c 'git apply /work/inputs/candidate.patch && go test ./... > /work/outputs/round-2.txt 2>&1'
 
 # 7. 校验下载成果，确认无误后再释放
 apsbx download --sandbox $sbx --remote outputs/round-2.txt --out ./sandbox-outputs/round-2.txt
@@ -84,7 +86,7 @@ apsbx upload --sandbox $sbx --file ./pr.patch --dest /work/inputs/pr.patch
 
 apsbx exec --sandbox $sbx --cwd /work/workspace `
   --env GOPROXY=off --env GOCACHE=/work/cache/go-build `
-  --wait -- sh -lc 'git apply /work/inputs/pr.patch && go test -mod=vendor ./... > /work/outputs/verify.txt 2>&1'
+  --wait -- sh -c 'git apply /work/inputs/pr.patch && go test -mod=vendor ./... > /work/outputs/verify.txt 2>&1'
 
 apsbx download --sandbox $sbx --remote outputs/verify.txt --out ./sandbox-outputs/verify.txt
 apsbx delete --sandbox $sbx --wait
@@ -140,7 +142,7 @@ apsbx logs --sandbox "$ID" --exec "$EXEC_ID" --stream stdout --out ./ci-stdout.l
 
 ## 场景 6：多任务并发与多 Agent 协作
 
-AP Sandbox 与 `apsbx` 不需要额外编排引擎或新命令，用现有可组合原语即可按需求选择三种拓扑（由宿主 Agent 根据 `apsbx doctor` 的 `callerMaxActive` 与 `gateway.maxConcurrent` 主动提出方案并与你确认）：
+AP Sandbox 与 `apsbx` 不需要额外编排引擎或新命令，用现有可组合原语即可按需求选择三种拓扑（由宿主 Agent 根据 `apsbx doctor` 的 `callerMaxActive` 与用户确认的网关并发度主动提出方案并与你确认）：
 
 - **单现场多 Agent / 多会话串行（成本最低）**：在同一个 Sandbox 里，不同（或相同）Agent 各自使用 `/work/inputs/` 下独立配置目录与独立会话，按轮次依次执行（如 Exec 1 让 Agent A 改代码、Exec 2 让 Agent B 评审或跑测、Exec 3 再修补）。适合依赖紧密、或 `gateway.maxConcurrent == 1` 的场景。
 - **单现场单 Exec 多会话 / 多 Agent 并发（只读多视角）**：同源码上传一次，在一个前台 `sh` 包装脚本里并发跑多个只读会话（同种 Agent 的多个独立会话，或多个不同 Agent 混用），各自使用独立的 `/work/cache/<role>` 状态目录与独立 prompt 文件、前台等齐所有子进程并分别记录退出码与输出到 `/work/outputs/r1/`；第二轮再按各自显式原生会话 ID 分别续聊。适合只读审查、依赖装配昂贵且 `gateway.maxConcurrent >= N` 的场景（注意：并行写代码会冲突，且运行中无法单独 Kill 某一路）。

@@ -7,9 +7,10 @@ import (
 
 // Sentinel errors for transport, security, and integrity boundaries.
 var (
-	ErrRedirectBlocked = errors.New("http redirect rejected to protect credentials")
-	ErrIntegrity       = errors.New("integrity verification failed")
-	ErrLocalExists     = errors.New("local destination already exists")
+	ErrRedirectBlocked   = errors.New("http redirect rejected to protect credentials")
+	ErrIntegrity         = errors.New("integrity verification failed")
+	ErrLocalExists       = errors.New("local destination already exists")
+	ErrAmbiguousResponse = errors.New("ambiguous or malformed response body")
 )
 
 // APIError represents a non-2xx Control Plane HTTP response.
