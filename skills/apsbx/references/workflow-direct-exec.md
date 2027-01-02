@@ -52,7 +52,7 @@ Save artifacts into a dedicated local output directory (never overwrite the host
 - Single regular file (≤ 128 MiB):
   `apsbx download --sandbox <id> --remote outputs/round-2.txt --out ./sandbox-outputs/round-2.txt`
 - Directory / multiple files (or on old-daemon `503` with `nextAction: "use_export"`):
-  `apsbx export --sandbox <id> --path outputs --out-dir ./sandbox-outputs`
+  `apsbx export --sandbox <id> --path outputs --out-dir ./sandbox-outputs` *(note: preserves the `outputs/` prefix, so files land under `./sandbox-outputs/outputs/...`)*
 - **If download/export fails (`exit 7`), DO NOT call `delete`.** Report `deadlineAt` and retry.
 
 ## Step 7 — Delete Explicitly & Confirm Terminal State

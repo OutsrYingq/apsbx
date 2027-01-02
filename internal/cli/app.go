@@ -318,9 +318,12 @@ func (c CommonFlags) contextArgs() []string {
 // Run executes the CLI command and returns a deterministic process exit code.
 func (a *App) Run(ctx context.Context, args []string) int {
 	rootCF := a.defaultCommonFlags()
+	var showVersion bool
 	rootFS := flag.NewFlagSet("apsbx", flag.ContinueOnError)
 	rootFS.SetOutput(io.Discard)
 	rootCF.bind(rootFS)
+	rootFS.BoolVar(&showVersion, "version", false, "Print CLI version and contract baseline")
+	rootFS.BoolVar(&showVersion, "v", false, "Print CLI version and contract baseline (shorthand)")
 
 	if err := rootFS.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -328,6 +331,14 @@ func (a *App) Run(ctx context.Context, args []string) int {
 			return ExitOK
 		}
 		return a.emitUsageError("root", err.Error())
+	}
+	if showVersion {
+		return a.emitSuccess(map[string]any{
+			"ok":               true,
+			"op":               "version",
+			"version":          Version,
+			"contractBaseline": ContractBaseline,
+		})
 	}
 
 	rest := rootFS.Args()

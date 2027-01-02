@@ -66,11 +66,12 @@ Once the shape is aligned, load **only the matching end-to-end playbook** and ex
 ## 6. Universal Hard Invariants (Never Violate in Any Workflow)
 
 Every `apsbx` command emits **one JSON object to `stdout`** and progress to `stderr`.
-1. **Path prefix rules**:
-   - `upload --dest`: absolute POSIX (`/work/workspace` or `/work/inputs/<subpath>` for dir; `/work/workspace/<subpath>` or `/work/inputs/<subpath>` for file). **Never `mkdir /work/workspace` before the first directory upload.**
+1. **Path prefix & transfer rules**:
+   - `upload --dest`: absolute POSIX (`/work/workspace` or `/work/inputs/<subpath>` for dir; `/work/workspace/<subpath>` or `/work/inputs/<subpath>` for file). **Never `mkdir /work/workspace` before the first directory upload.** Single-file `upload --file` does **not** auto-create missing nested parent directories (returns `404 SANDBOX_PATH_NOT_FOUND`); use `upload --src <dir>` for nested config folders, upload single files directly under existing `/work/inputs/<file>`, or `mkdir -p` first.
    - `exec --cwd`: absolute POSIX inside `/work` (`/work` or `/work/workspace`).
-   - `download --remote` & `export --path`: **relative to `/work`** (no leading `/`, no `/work/` prefix—e.g. `outputs/report.txt`, `outputs`).
-2. **Shell & volume rules**:
+   - `download --remote` & `export --path`: **relative to `/work`** (no leading `/`, no `/work/` prefix—e.g. `outputs/report.txt`, `outputs`). Note that `apsbx export --path outputs --out-dir ./sandbox-outputs` **preserves the `outputs/` relative prefix** (files land under `./sandbox-outputs/outputs/...`).
+2. **Shell, concurrency & volume rules**:
+   - **Single active `exec` per sandbox**: while a long `exec` (e.g. `npm install` or an Agent turn) is running, never submit a second probe `exec` (returns `409 SANDBOX_BUSY`); observe progress only via read-only `apsbx wait` and `apsbx logs`.
    - For multi-line scripts or remote `$VARS`, write a local LF temp script and run `apsbx exec --sandbox <id> --stdin-file <script.sh> --wait -- sh -s` (eliminates Windows PowerShell vs bash quoting traps).
    - Env vars do not persist across `exec` calls; never override `HOME`, `TMPDIR`, or `AP_*`.
    - Keep `$HOME` and `/tmp` tiny (typically 256 MiB); put downloads, toolchains, and caches under `/work/tools`, `/work/bin`, and `/work/cache`.

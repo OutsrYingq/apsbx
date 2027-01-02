@@ -696,3 +696,12 @@ func TestMalformed202ReceiptEntersUnknownRecoveryAndPreservesProfileContext(t *t
 		t.Fatalf("expected journal lastStatus=unknown on corrupt 202, got %v", rec)
 	}
 }
+
+func TestVersionSubcommandAndFlags(t *testing.T) {
+	for _, arg := range []string{"version", "--version", "-v"} {
+		code, out, _ := runCLI(t, map[string]string{}, arg)
+		if code != ExitOK || out["ok"] != true || out["op"] != "version" {
+			t.Fatalf("apsbx %s failed: code=%d out=%v", arg, code, out)
+		}
+	}
+}

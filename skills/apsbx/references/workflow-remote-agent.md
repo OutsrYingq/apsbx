@@ -27,6 +27,7 @@ Save `sandbox.id`, `sandbox.deadlineAt`, and `sandbox.execMaxTimeoutSeconds`.
    - `apsbx upload --sandbox <id> --src . --dest /work/workspace`
 2. **Custom Agent config / skills / rules → `/work/inputs/<agent-config>`**:
    - Keep Agent configs completely outside `/work/workspace` so they never pollute code diffs or exported patches.
+   - Use directory upload (`apsbx upload --sandbox <id> --src ./agent-config --dest /work/inputs/<agent-config>`) for nested config folders. **Do not** call single-file `upload --file` into a non-existent nested directory like `/work/inputs/sub/file` (AP returns `404 SANDBOX_PATH_NOT_FOUND` unless the parent directory already exists—either use `--src`, put single files directly in pre-created `/work/inputs/<file>`, or `mkdir -p` first).
    - On `gateway-only` / `internet-gateway`, never embed plaintext upstream API keys—reference `AP_GATEWAY_URL` and `AP_GATEWAY_TOKEN` (or render at exec time into `$HOME/...`).
 3. **Task prompt → `/work/inputs/prompt-round-001.txt`**:
    - `apsbx upload --sandbox <id> --file ./prompt-round-001.txt --dest /work/inputs/prompt-round-001.txt`
@@ -81,6 +82,7 @@ Some Agents attempt to spawn an inner Linux sandbox (`bubblewrap` / `CLONE_NEWUS
   3. **After explicit user confirmation**, disable the Agent's inner sandbox flag/setting for that run and continue.
 
 ### Step 6 — Observe Long Runs, Interrupt, or Iterate
+- **Single active `exec` only**: never send a second `exec` to check progress while an install or Agent turn is still running (AP enforces single-activity exclusion and returns `409 SANDBOX_BUSY`). Always observe in-flight runs using read-only `apsbx wait` and `apsbx logs`.
 - **`waitTimedOut: true`**: the remote Agent is still running (NOT killed). Resume with `apsbx wait --sandbox <id> --exec <execId>`, and optionally inspect progress via `apsbx logs --sandbox <id> --exec <execId> --stream stdout --offset <n>`.
 - **Exit code `10` (`unknown`) or disconnect**: STOP—never re-send the prompt with a new key. Switch to [recovery.md](recovery.md) and inspect the original `opKey`.
 - **Stop active turn without destroying sandbox**: `apsbx kill --sandbox <id> --exec <execId>`.
@@ -91,7 +93,7 @@ Some Agents attempt to spawn an inner Linux sandbox (`bubblewrap` / `CLONE_NEWUS
    ```bash
    apsbx export --sandbox <id> --path outputs --out-dir ./sandbox-outputs
    ```
-   (Use `apsbx download` for a single file; switch to `apsbx export` if an older daemon returns `503` with `nextAction: "use_export"`.)
+   **Path note**: `export` preserves the relative `--path` prefix under `--out-dir`, so exported files land at `./sandbox-outputs/outputs/<file>` (not flattened directly into `./sandbox-outputs/<file>`). (Use `apsbx download` for a single file; switch to `apsbx export` if an older daemon returns `503` with `nextAction: "use_export"`.)
 2. **If download/export fails (`exit 7`), DO NOT run `delete`.** Keep the sandbox alive, report `deadlineAt`, and retry reading.
 3. Once verified on host disk, release explicitly:
    ```bash
